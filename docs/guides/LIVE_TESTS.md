@@ -225,7 +225,8 @@ local two-mailroom setup above does not serve it. By default the engine
 uses `https://payjo.in` and its built-in relays, as a user's wallet
 would; the relays must accept `CONNECT` to the directory
 (payjoin-mailroom does). The directory is network-agnostic, so the lab's
-regtest coins are fine. Not run yet.
+regtest coins are fine. Last run: 2026-12-10, `https://payjo.in` and the
+built-in relays, passed.
 
 | Variable | Effect |
 |---|---|
@@ -237,6 +238,33 @@ regtest coins are fine. Not run yet.
 TEMPLAR_LIVE_TESTLAB_URL=http://127.0.0.1:<scratch lab port> \
 cargo test -p templarlib live_testlab_payjoin_v2_receive -- --ignored --nocapture
 ```
+
+### Receiving from another sender
+
+| Test | Crate | What it proves |
+|---|---|---|
+| `live_testlab_payjoin_v2_receives_from_another_sender` | templarlib | the engine receives a payjoin from a payer that is another process: a fresh wallet joins the lab, gets 0.001 BTC, makes a 50 000-sat link and writes it to `TEMPLAR_LIVE_PAYJOIN_LINK_FILE`; it answers the payer's Original with a coin of its own and waits for the payjoin, mining a block every 2 s (up to a minute); the session ends `completed`, the wallet holds 150 000 sats and the `list_activity` row has `payjoin: true` |
+
+The payer reads the link from that file and pays it on the same regtest
+while the test waits (up to 5 minutes for the Original). A second engine
+does: `live_testlab_payjoin_v2_pays_a_given_link` with
+`TEMPLAR_LIVE_PAYJOIN_URI="$(cat <file>)"`. `payjoin-cli send` 1.0.0 does
+not work as payer on a lab with bitcoind 32: it cannot read the version-2
+PSBT that `walletcreatefundedpsbt` returns there by default.
+
+| Variable | Effect |
+|---|---|
+| `TEMPLAR_LIVE_TESTLAB_URL` | the scratch lab's base URL (required) |
+| `TEMPLAR_LIVE_PAYJOIN_LINK_FILE` | where the test writes its link for the payer (required); it holds the mailbox's keys, delete it afterwards |
+
+```bash
+TEMPLAR_LIVE_TESTLAB_URL=http://127.0.0.1:<scratch lab port> \
+TEMPLAR_LIVE_PAYJOIN_LINK_FILE=/path/to/link.txt \
+cargo test -p templarlib live_testlab_payjoin_v2_receives_from_another_sender -- --ignored --nocapture
+```
+
+Last run: 2026-12-10, paid by `live_testlab_payjoin_v2_pays_a_given_link`
+in a second process, passed.
 
 ## Against SideSwap's public testnet API
 

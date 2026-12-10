@@ -9639,6 +9639,8 @@ mod payjoin_send {
             eprintln!("[live] payjoin {txid} broadcast");
             mine();
             b.wait_balance("BTC", "receiver paid", |x| x == 150_000);
+            // The payer's history has the payjoin only after its own sync.
+            a.wait_balance("BTC", "payer paid", |x| x < 150_000);
             let settled = b.ok("payjoin_receive_step", rids.clone());
             assert_eq!(settled["state"], json!("completed"), "{settled}");
             assert_eq!(settled["txid"], json!(txid));
@@ -9654,6 +9656,87 @@ mod payjoin_send {
             }
             assert!(b.ok("payjoin_receive_forget", rids).is_null());
             assert!(a.ok("payjoin_forget", sids).is_null());
+        }
+
+        /// The engine receives a payjoin from someone else's sender on a
+        /// scratch lab's Bitcoin regtest, e.g. `payjoin-cli send` on the
+        /// lab's bitcoind: a fresh wallet joins the lab, gets 0.001 BTC,
+        /// makes a 50 000-sat link and writes it to the file
+        /// `TEMPLAR_LIVE_PAYJOIN_LINK_FILE` for the payer; it then answers
+        /// the payer's Original with a coin of its own
+        /// (`payjoin_receive_step`, `payjoin_receive_finish`) and waits for
+        /// the payjoin, mining as it goes. See docs/guides/LIVE_TESTS.md.
+        #[test]
+        #[ignore = "needs a scratch Templar testlab and a payer for the link it writes (TEMPLAR_LIVE_TESTLAB_URL, TEMPLAR_LIVE_PAYJOIN_LINK_FILE)"]
+        fn live_testlab_payjoin_v2_receives_from_another_sender() {
+            let need = |name: &str| {
+                std::env::var(name)
+                    .unwrap_or_else(|_| panic!("{name} is not set (docs/guides/LIVE_TESTS.md)"))
+            };
+            let lab = need("TEMPLAR_LIVE_TESTLAB_URL")
+                .trim_end_matches('/')
+                .to_string();
+            let link_file = need("TEMPLAR_LIVE_PAYJOIN_LINK_FILE");
+            let mine = || {
+                super::super::lab_post(
+                    &format!("{lab}/admin/api/mine"),
+                    json!({ "chain": "bitcoin", "blocks": 1 }),
+                );
+            };
+
+            let mut b = super::super::LabWallet::join(&lab, "Live payjoin receiver");
+            let addr = b.address("BTC");
+            super::super::lab_post(
+                &format!("{lab}/admin/api/send"),
+                json!({ "network": "bitcoin-regtest", "address": addr, "amount": "0.001" }),
+            );
+            mine();
+            b.wait_balance("BTC", "receiver funded", |x| x == 100_000);
+
+            let link = b.ok("payjoin_receive_start", json!({ "amount_sats": 50_000 }));
+            assert_eq!(link["can_contribute"], json!(true));
+            let ids = json!({ "id": link["id"] });
+            std::fs::write(&link_file, link["uri"].as_str().unwrap()).unwrap();
+            eprintln!("[live] link written; waiting for the payer");
+
+            // Each step waits up to 30 s at the directory: 5 minutes in all.
+            let mut ready = Value::Null;
+            for _ in 0..10 {
+                ready = b.ok("payjoin_receive_step", ids.clone());
+                if ready["state"] == json!("request_ready") {
+                    break;
+                }
+            }
+            assert_eq!(ready["state"], json!("request_ready"), "{}", ready["state"]);
+            assert!(!ready["proposal"]["contributed"].is_null());
+            eprintln!("[live] proposal: {}", ready["proposal"]);
+            let sent = b.ok("payjoin_receive_finish", ids.clone());
+            assert_eq!(sent["state"], json!("proposal_sent"), "{}", sent["state"]);
+
+            // The payer signs and broadcasts in its own time.
+            let mut settled = Value::Null;
+            for _ in 0..30 {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                mine();
+                b.sync();
+                settled = b.ok("payjoin_receive_step", ids.clone());
+                if settled["state"] != json!("proposal_sent") {
+                    break;
+                }
+            }
+            assert_eq!(settled["state"], json!("completed"), "{}", settled["state"]);
+            let txid = settled["txid"].clone();
+            eprintln!("[live] payjoin {txid} received");
+            b.wait_balance("BTC", "receiver paid", |x| x == 150_000);
+            let history = b.ok("list_activity", json!({}));
+            let row = history
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["txid"] == txid)
+                .expect("payjoin in history");
+            assert_eq!(row["payjoin"], json!(true), "{row}");
+            assert!(b.ok("payjoin_receive_forget", ids).is_null());
         }
     }
 }
