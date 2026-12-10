@@ -5,6 +5,8 @@ pub mod device;
 #[cfg(feature = "hardware")]
 pub mod hardware;
 pub mod multisig;
+#[cfg(feature = "payjoin")]
+pub mod payjoin;
 pub mod psbt;
 pub mod wallet;
 pub mod watch_only;

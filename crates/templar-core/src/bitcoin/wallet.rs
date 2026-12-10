@@ -362,7 +362,10 @@ fn transaction_fee_from_electrum(
     })
 }
 
-fn reject_absurd_fee(
+/// Refuses a fee above [`ABSURD_FEE_FLOOR_SATS`] that is also above a
+/// tenth of what `psbt` moves. Every builder runs it on what it built; a
+/// payjoin proposal, built by the receiver, meets it before signing.
+pub fn reject_absurd_fee(
     psbt: &PartiallySignedTransaction,
     fee: Option<u64>,
 ) -> Result<(), TemplarError> {
@@ -942,6 +945,57 @@ impl WalletManager {
     /// Whether `script` belongs to this wallet (either keychain).
     pub fn is_mine(&self, script: &bdk::bitcoin::Script) -> bool {
         self.wallet.is_mine(script).unwrap_or(false)
+    }
+
+    /// The wallet's own record of the coin at `outpoint`, spent or not.
+    pub fn own_utxo(&self, outpoint: &bdk::bitcoin::OutPoint) -> Option<bdk::LocalUtxo> {
+        self.wallet.get_utxo(*outpoint).ok().flatten()
+    }
+
+    /// Gives every input that spends one of this wallet's coins, and every
+    /// output that pays it, the data a signer needs, from the wallet's own
+    /// database: the previous transaction and output, the key origins and
+    /// the witness script. A PSBT that comes back from someone else (a
+    /// payjoin receiver) may have lost them, and a hardware signer cannot
+    /// recognise its own coins or change without them. Inputs that are not
+    /// this wallet's are left exactly as they are.
+    pub fn restore_own_psbt_data(
+        &self,
+        psbt: &mut PartiallySignedTransaction,
+    ) -> Result<(), TemplarError> {
+        use bdk::database::Database;
+        use bdk::miniscript::psbt::PsbtExt;
+
+        for i in 0..psbt.unsigned_tx.input.len() {
+            let outpoint = psbt.unsigned_tx.input[i].previous_output;
+            let Some(utxo) = self.own_utxo(&outpoint) else {
+                continue;
+            };
+            let input = self
+                .wallet
+                .get_psbt_input(utxo, None, false)
+                .map_err(|e| BitcoinError::PsbtError(format!("Input {i}: {e}")))?;
+            psbt.inputs[i] = input;
+        }
+        for i in 0..psbt.unsigned_tx.output.len() {
+            let script = psbt.unsigned_tx.output[i].script_pubkey.clone();
+            let path = self
+                .wallet
+                .database()
+                .get_path_from_script_pubkey(&script)
+                .map_err(|e| BitcoinError::PsbtError(format!("Output {i}: {e}")))?;
+            let Some((keychain, child)) = path else {
+                continue;
+            };
+            let descriptor = self
+                .wallet
+                .get_descriptor_for_keychain(keychain)
+                .at_derivation_index(child)
+                .map_err(|e| BitcoinError::PsbtError(format!("Output {i}: {e}")))?;
+            psbt.update_output_with_descriptor(i, &descriptor)
+                .map_err(|e| BitcoinError::PsbtError(format!("Output {i}: {e:?}")))?;
+        }
+        Ok(())
     }
 
     /// Manual coin control must not build a double-spend: BDK's builder

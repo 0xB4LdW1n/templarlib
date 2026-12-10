@@ -1,5 +1,6 @@
 //! The one way the engine reads an HTTP service it does not control (the
-//! order book, the HTLC coordinator, the public asset registry): no
+//! order book, the HTLC coordinator, the public asset registry, a payjoin
+//! receiver or OHTTP relay): no
 //! redirects, a connect and a whole-request timeout, a bounded body, and
 //! error texts that are printable, bounded and free of the request URL
 //! (which may carry credentials). `test_server::fetch_profile` follows the
@@ -76,11 +77,30 @@ pub struct Answer {
     pub body: String,
 }
 
+/// An answer whose body is bytes (a binary protocol: OHTTP, BIP 77).
+pub struct RawAnswer {
+    pub status: StatusCode,
+    pub retry_after: Option<u64>,
+    pub body: Vec<u8>,
+}
+
 /// Sends `request` and reads the answer. A redirect is refused (the URL
 /// must be the one configured), a body larger than `max_bytes` is an
 /// error, and neither the URL nor more than a bounded excerpt of a body
 /// ever reaches an error text.
 pub fn send(request: RequestBuilder, max_bytes: u64) -> Result<Answer, String> {
+    let raw = send_bytes(request, max_bytes)?;
+    let body = String::from_utf8(raw.body).map_err(|_| "the answer is not UTF-8".to_string())?;
+    Ok(Answer {
+        status: raw.status,
+        retry_after: raw.retry_after,
+        body,
+    })
+}
+
+/// [`send`] for a body that is not text: the same rules, the body kept as
+/// bytes.
+pub fn send_bytes(request: RequestBuilder, max_bytes: u64) -> Result<RawAnswer, String> {
     let resp = request.send().map_err(|e| error_text(&e))?;
     let status = resp.status();
     if status.is_redirection() {
@@ -104,8 +124,7 @@ pub fn send(request: RequestBuilder, max_bytes: u64) -> Result<Answer, String> {
     if body.len() as u64 > max_bytes {
         return Err(format!("the answer is larger than {max_bytes} bytes"));
     }
-    let body = String::from_utf8(body).map_err(|_| "the answer is not UTF-8".to_string())?;
-    Ok(Answer {
+    Ok(RawAnswer {
         status,
         retry_after,
         body,
@@ -165,6 +184,19 @@ pub(crate) mod tests {
         assert!(get(&url, 1_000).err().unwrap().contains("larger than 1000"));
         let ok = get(&url, 10_000).ok().unwrap();
         assert_eq!(ok.body.len(), 5_000);
+    }
+
+    #[test]
+    fn binary_bodies_come_back_as_bytes() {
+        let mut raw = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n".to_vec();
+        raw.extend_from_slice(&[0xff, 0x00, 0xfe, 0x01]);
+        let url = serve_raw(raw);
+        let client = client(Duration::from_secs(5)).unwrap();
+        let ok = send_bytes(client.get(&url), 10).ok().unwrap();
+        assert_eq!(ok.body, vec![0xff, 0x00, 0xfe, 0x01]);
+        // The text variant refuses the same answer.
+        let err = get(&url, 10).err().unwrap();
+        assert!(err.contains("not UTF-8"), "{err}");
     }
 
     #[test]

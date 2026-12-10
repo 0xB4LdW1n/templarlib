@@ -1,6 +1,7 @@
 //! The one place that decides which servers the wallet talks to: the order
 //! book, the Liquid chain backend, the Bitcoin network and its Electrum
-//! server, and the parameters of a Liquid regtest.
+//! server, the parameters of a Liquid regtest, and the OHTTP relays a BIP 77
+//! payjoin goes through.
 //!
 //! Every value is resolved with the same precedence:
 //!
@@ -34,6 +35,26 @@ pub const ENV_SWAP_MARKETS_URL: &str = "TEMPLAR_SWAP_MARKETS_URL";
 /// Overrides the publish URL. Kept for old setups that publish through the
 /// order book's admin route (`…/api/admin/offers`).
 pub const ENV_SWAP_ADMIN_URL: &str = "TEMPLAR_SWAP_ADMIN_URL";
+
+/// Overrides the OHTTP relays a BIP 77 payjoin is sent through: one URL or
+/// several, separated by commas (for instance a local mailroom beside a
+/// Bitcoin regtest).
+#[cfg(feature = "payjoin")]
+pub const ENV_PAYJOIN_OHTTP_RELAYS: &str = "TEMPLAR_PAYJOIN_OHTTP_RELAYS";
+
+/// The Payjoin Mailroom operators payjoin.org lists
+/// (<https://payjoin.org/mailroom>, "Payjoin Mailroom Operators", checked
+/// 2026-12-10). Each serves an OHTTP relay and a BIP 77 directory from one
+/// URL. A relay forwards encrypted requests and is network-agnostic: it
+/// sees the wallet's IP address and the directory's origin, never a
+/// payment. payjoin.org asks wallets to use every listed operator and pick
+/// one at random per session, so the session starts at a random one.
+#[cfg(feature = "payjoin")]
+pub const DEFAULT_PAYJOIN_OHTTP_RELAYS: &[&str] = &[
+    "https://pj.bobspacebkk.com",
+    "https://pj.pow.plan-b.foundation",
+    "https://payjoin.lab.vinteum.org",
+];
 
 /// Where a resolved value came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -217,6 +238,52 @@ impl<'a> Endpoints<'a> {
             (None, None) => Resolved::new(BitcoinBackend::testnet_default(), Source::Default),
         }
     }
+}
+
+#[cfg(feature = "payjoin")]
+impl Endpoints<'_> {
+    /// The OHTTP relays for a BIP 77 payjoin: `TEMPLAR_PAYJOIN_OHTTP_RELAYS`
+    /// (comma-separated; entries that are not `http(s)://host…` are logged
+    /// and skipped), else [`DEFAULT_PAYJOIN_OHTTP_RELAYS`]. A test-server
+    /// profile names no relay: a relay is a privacy choice, not a property
+    /// of a lab, and the profile never names a server outside its regtest.
+    pub fn payjoin_ohttp_relays(&self) -> Resolved<Vec<String>> {
+        if let Some(raw) = env_non_empty(ENV_PAYJOIN_OHTTP_RELAYS) {
+            let relays = parse_relay_list(&raw);
+            if !relays.is_empty() {
+                return Resolved::new(relays, Source::Env);
+            }
+            eprintln!("[payjoin] {ENV_PAYJOIN_OHTTP_RELAYS} names no usable URL; ignored");
+        }
+        Resolved::new(
+            DEFAULT_PAYJOIN_OHTTP_RELAYS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            Source::Default,
+        )
+    }
+}
+
+/// The `http(s)://host…` entries of a comma-separated list, trimmed and
+/// without a trailing slash.
+#[cfg(feature = "payjoin")]
+fn parse_relay_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| {
+            let ok = s
+                .split_once("://")
+                .is_some_and(|(scheme, rest)| {
+                    matches!(scheme, "http" | "https") && !rest.is_empty() && !rest.contains('@')
+                });
+            if !ok {
+                eprintln!("[payjoin] {ENV_PAYJOIN_OHTTP_RELAYS}: skipped an entry that is not an http(s) URL");
+            }
+            ok.then(|| s.trim_end_matches('/').to_string())
+        })
+        .collect()
 }
 
 /// A test server's native Elements peg: its regtest `peg` block, complete,
@@ -526,6 +593,33 @@ mod tests {
         q.regtest.peg.pegin_confirmations = Some(0);
         let err = why(&Endpoints::new(Some(&q)), &lab);
         assert!(err.contains("zero confirmations"), "{err}");
+    }
+
+    #[cfg(feature = "payjoin")]
+    #[test]
+    fn payjoin_relays_default_to_the_listed_operators() {
+        let r = Endpoints::default().payjoin_ohttp_relays();
+        assert_eq!(r.source, Source::Default);
+        assert_eq!(r.value.len(), DEFAULT_PAYJOIN_OHTTP_RELAYS.len());
+        assert!(r.value.iter().all(|u| u.starts_with("https://")));
+        // A lab profile does not change them.
+        let p = profile();
+        assert_eq!(Endpoints::new(Some(&p)).payjoin_ohttp_relays(), r);
+    }
+
+    #[cfg(feature = "payjoin")]
+    #[test]
+    fn relay_lists_keep_only_http_urls() {
+        assert_eq!(
+            parse_relay_list(
+                " https://a.example/ ,http://127.0.0.1:3000, ftp://x, nope,https://u:p@h"
+            ),
+            vec![
+                "https://a.example".to_string(),
+                "http://127.0.0.1:3000".to_string()
+            ]
+        );
+        assert!(parse_relay_list(" , ").is_empty());
     }
 
     #[test]
