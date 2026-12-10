@@ -1440,8 +1440,16 @@ Original's fee rate: this wallet pays at most its coin's weight (272 wu)
 at that rate, and the sender's change pays the rest, up to what its
 Original offered. Then the wallet's own check, run again right before
 the signature: the proposal spends the Original's inputs and that coin,
-nothing else, and its outputs pay this wallet at least what the Original
-paid plus the whole coin, minus that capped share. `payjoin_receive_finish`
+nothing else; the Original's fee rate is at most 1000 sat/vB, the most any
+builder of this wallet pays, so this wallet's share is at most 68 000 sats;
+its outputs pay this wallet at least what the Original paid plus the whole
+coin, minus that capped share, and never less than the coin itself (the
+share never exceeds the payment); and its fee passes the absurd-fee guard
+every builder runs (above 1 000 000 sats and above a tenth of what the
+outputs move). A share cap above the payment and the coin together is a
+refusal too. A failed check ends the session `failed`
+(`proposal_failed`) with nothing signed; the Original stays available to
+`payjoin_receive_fallback`. `payjoin_receive_finish`
 also checks that the proposal is the one that was checked, and that the
 coin is still an unspent coin of this wallet worth the same, not frozen
 and not held by another session, before the key touches it; it signs
@@ -1454,7 +1462,7 @@ that one input only.
 |---|---|---|
 | `expired` | The link expired before a sender paid it, or before the proposal left | `expired` |
 | `original_rejected` | The Original failed a check: malformed, spends a coin of this wallet, offers a coin an earlier Original offered, pays this wallet nothing | `failed` |
-| `proposal_failed` | The proposal could not be built (the sender's minimum fee rate, no coin could be added), or failed the checks before signing | `failed` |
+| `proposal_failed` | The proposal could not be built (the sender's minimum fee rate, no coin could be added, the Original's fee rate above 1000 sat/vB, a fee share above the payment, an absurd fee), or failed the checks before signing | `failed` |
 | `directory_error` | The directory answered an error the session cannot recover from | `failed` |
 | `original_seen` | The Original is in the wallet's history: it paid without the payjoin | `paid_original` |
 | `user` | `payjoin_receive_fallback` broadcast the Original | `paid_original` |

@@ -294,9 +294,10 @@ pub struct WalletManager {
 /// Fee rates the builder accepts, in sat/vB. 0.1 is the relay floor since
 /// Bitcoin Core 30 and the lowest the send screen offers; above 1000 nothing
 /// on testnet has ever needed it, and a slipped decimal point should fail
-/// here rather than on chain.
+/// here rather than on chain. A received payjoin is held to the same ceiling
+/// (`bitcoin::payjoin_receive`).
 const MIN_FEE_RATE_SAT_VB: f32 = 0.1;
-const MAX_FEE_RATE_SAT_VB: f32 = 1000.0;
+pub(crate) const MAX_FEE_RATE_SAT_VB: f32 = 1000.0;
 
 /// A fee the wallet will not pay without an explicit rebuild at a sane rate:
 /// above 0.01 BTC and above a tenth of what the transaction moves. The

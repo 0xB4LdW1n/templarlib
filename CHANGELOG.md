@@ -83,7 +83,9 @@ with 0, any release may change the method contract.
   with its own share capped at that coin's weight, and signs that one
   input in `payjoin_receive_finish` after checking the stored proposal
   again (it never signs a proposal paying it less than the Original plus
-  the coin, minus that share). `payjoin_receive_step` runs its round
+  the coin, minus that share, nor less than the coin; it adds no coin to
+  an Original above 1000 sat/vB, so its share is at most 68 000 sats; the
+  proposal meets the builders' absurd-fee guard). `payjoin_receive_step` runs its round
   outside the engine lock like `payjoin_step`. The Original stays the
   fallback (`payjoin_receive_fallback`). The added coin is reserved from
   `request_ready` until the session ends; the coins Originals offer are

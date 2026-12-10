@@ -49,6 +49,7 @@ use super::payjoin::{
     ERR_PAYJOIN_INVALID_PSBT, ERR_PAYJOIN_NO_RELAY, ERR_PAYJOIN_STATE, REASON_EXPIRED,
     V2_POLL_TIMEOUT, V2_POST_TIMEOUT,
 };
+use super::wallet::{reject_absurd_fee, MAX_FEE_RATE_SAT_VB};
 
 // Why a receive session did not end as a payjoin, on top of the sender's
 // `expired`, `original_seen`, `user` and `spent_elsewhere` (docs/API.md).
@@ -74,6 +75,13 @@ const MAX_KEYS_BYTES: u64 = 1 + 2 + 65 + 2 + u16::MAX as u64 - 3;
 /// (160 wu), an empty scriptSig (4), the witness count (1) and the largest
 /// witness (a 73-byte signature push and a 34-byte key push).
 const P2WPKH_INPUT_WEIGHT_WU: u64 = 160 + 4 + 1 + 73 + 34;
+
+/// The highest fee rate at which this wallet adds its coin: the most any of
+/// its builders pays ([`MAX_FEE_RATE_SAT_VB`], 1000 sat/vB = 250 000
+/// sat/kwu). The sender picks the Original's rate, and this wallet's fee
+/// share is its coin's weight at that rate, so this bounds the share at
+/// 272 wu × 250 sat/wu / 1000 = 68 000 sats.
+const MAX_FEE_RATE: pjb::FeeRate = pjb::FeeRate::from_sat_per_kwu(MAX_FEE_RATE_SAT_VB as u64 * 250);
 
 /// A receive session's protocol state: the crate's event log, replayed to
 /// get the receiver back.
@@ -392,7 +400,8 @@ pub struct ProposalFacts {
     /// What the proposal's outputs pay this wallet minus the coin it adds.
     pub receive_sats: u64,
     /// What this wallet pays toward the fee: `received_sats` minus
-    /// `receive_sats`, never more than its cap.
+    /// `receive_sats` (0 when the proposal pays more), never more than its
+    /// cap nor than `received_sats`.
     pub fee_contribution_sats: u64,
 }
 
@@ -636,11 +645,15 @@ fn original_fee(committed: &pjb::Psbt, original: &Transaction) -> Result<u64, St
 
 /// The wallet's own check of `proposal` (a [`Proposal::psbt`]) against the
 /// signed `original` and the coin it adds, `contributed`: it spends the
-/// Original's inputs and, at most, that coin; and its outputs pay this
-/// wallet at least what the Original paid it plus the whole coin, minus
-/// this wallet's fee share, capped at the coin's weight
-/// ([`P2WPKH_INPUT_WEIGHT_WU`]) at the Original's fee rate. Run when the
-/// proposal is built and again right before it is signed.
+/// Original's inputs and, at most, that coin; with a coin, the Original's
+/// fee rate is at most [`MAX_FEE_RATE`]; its outputs pay this wallet at
+/// least what the Original paid it plus the whole coin, minus this wallet's
+/// fee share, capped at the coin's weight ([`P2WPKH_INPUT_WEIGHT_WU`]) at
+/// the Original's fee rate, and never less than the coin itself; and its
+/// fee passes [`reject_absurd_fee`]. It fails closed: a sum that overflows
+/// or a cap above the payment and the coin is a refusal, never a lower
+/// floor. Run when the proposal is built and again right before it is
+/// signed.
 pub fn proposal_facts(
     proposal: &BdkPsbt,
     original: &Transaction,
@@ -687,6 +700,14 @@ pub fn proposal_facts(
     let coin = contributed.map_or(0, |(_, v)| v);
     let rate = fee_rate(original_fee, original);
     let cap = match contributed {
+        Some(_) if rate > MAX_FEE_RATE => {
+            return Err(fail(format!(
+                "the Original pays {} sat/vB, above the {} sat/vB this wallet ever pays: no \
+                 coin of this wallet is added at that rate",
+                rate.to_sat_per_vb_floor(),
+                MAX_FEE_RATE.to_sat_per_vb_floor()
+            )))
+        }
         Some(_) => rate
             .checked_mul_by_weight(pjb::Weight::from_wu(P2WPKH_INPUT_WEIGHT_WU))
             .map(|a| a.to_sat())
@@ -694,11 +715,17 @@ pub fn proposal_facts(
         None => 0,
     };
     // At least: what the Original paid us, plus our coin, minus the capped
-    // fee share. Never less.
+    // fee share. Never less, and never a floor that does not hold.
     let floor = received
         .checked_add(coin)
-        .and_then(|v| v.checked_sub(cap))
-        .unwrap_or(0);
+        .ok_or_else(|| fail("the payment and the coin overflow".into()))?
+        .checked_sub(cap)
+        .ok_or_else(|| {
+            fail(format!(
+                "this wallet's fee share could reach {cap} sats, more than the Original's \
+                 {received} sats and the coin's {coin} together"
+            ))
+        })?;
     if paid_to_us < floor {
         return Err(fail(format!(
             "the proposal pays this wallet {paid_to_us} sats, less than the {floor} sats it \
@@ -718,7 +745,14 @@ pub fn proposal_facts(
     let fee_sats = spent
         .checked_sub(out)
         .ok_or_else(|| fail("the proposal pays out more than it spends".into()))?;
-    let receive_sats = paid_to_us.saturating_sub(coin);
+    reject_absurd_fee(proposal, Some(fee_sats)).map_err(|e| fail(format!("the proposal: {e}")))?;
+    // A payment that costs this wallet more than it brings is no payment.
+    let receive_sats = paid_to_us.checked_sub(coin).ok_or_else(|| {
+        fail(format!(
+            "the proposal pays this wallet {paid_to_us} sats, less than the {coin} sats of the \
+             coin it adds"
+        ))
+    })?;
     Ok(ProposalFacts {
         original_fee_sats: original_fee,
         received_sats: received,
@@ -857,64 +891,111 @@ mod tests {
     const OUR_COIN: u64 = 80_000;
     const ORIGINAL_FEE: u64 = 282;
 
-    /// The sender's Original: one coin, the payment and its change.
+    /// A payment: the sender's coin, what its Original pays us and its fee,
+    /// and the value of the coin we add.
+    #[derive(Clone, Copy)]
+    struct Case {
+        sender_coin: u64,
+        paid: u64,
+        fee: u64,
+        coin: u64,
+    }
+
+    const CASE: Case = Case {
+        sender_coin: SENDER_COIN,
+        paid: PAID,
+        fee: ORIGINAL_FEE,
+        coin: OUR_COIN,
+    };
+
+    fn is_mine(s: &Script) -> bool {
+        s == script(OURS).as_script()
+    }
+
+    impl Case {
+        /// The sender's Original: one coin, the payment and its change.
+        fn original(self) -> Transaction {
+            Transaction {
+                version: 2,
+                lock_time: LockTime::ZERO,
+                input: vec![txin(outpoint(1, 0), true)],
+                output: vec![
+                    TxOut {
+                        value: self.paid,
+                        script_pubkey: script(OURS),
+                    },
+                    TxOut {
+                        value: self.sender_coin - self.paid - self.fee,
+                        script_pubkey: script(0xbb),
+                    },
+                ],
+            }
+        }
+
+        /// The Original's fee rate, sat/kwu, rounded down.
+        fn rate_kwu(self) -> u64 {
+            self.fee * 1000 / self.original().weight().to_wu()
+        }
+
+        /// The most this wallet may pay toward the fee for its coin.
+        fn cap(self) -> u64 {
+            (self.rate_kwu() * P2WPKH_INPUT_WEIGHT_WU).div_ceil(1000)
+        }
+
+        /// A proposal adding our coin and paying us `to_us`, the sender's
+        /// change as in the Original.
+        fn proposal(self, to_us: u64, extra_input: bool) -> BdkPsbt {
+            let o = self.original();
+            let mut input = vec![txin(outpoint(1, 0), false), txin(outpoint(9, 1), false)];
+            if extra_input {
+                input.push(txin(outpoint(7, 0), false));
+            }
+            let tx = Transaction {
+                version: 2,
+                lock_time: LockTime::ZERO,
+                input,
+                output: vec![
+                    TxOut {
+                        value: to_us,
+                        script_pubkey: script(OURS),
+                    },
+                    o.output[1].clone(),
+                ],
+            };
+            let mut psbt = BdkPsbt::from_unsigned_tx(tx).unwrap();
+            let values = [self.sender_coin, self.coin, 10_000];
+            for (i, value) in values.iter().take(psbt.inputs.len()).enumerate() {
+                psbt.inputs[i].witness_utxo = Some(TxOut {
+                    value: *value,
+                    script_pubkey: script(if i == 1 { OURS } else { 0xcc }),
+                });
+            }
+            psbt
+        }
+
+        fn facts(self, to_us: u64) -> Result<ProposalFacts, (&'static str, String)> {
+            proposal_facts(
+                &self.proposal(to_us, false),
+                &self.original(),
+                Some((outpoint(9, 1), self.coin)),
+                &is_mine,
+            )
+        }
+    }
+
     fn original() -> Transaction {
-        Transaction {
-            version: 2,
-            lock_time: LockTime::ZERO,
-            input: vec![txin(outpoint(1, 0), true)],
-            output: vec![
-                TxOut {
-                    value: PAID,
-                    script_pubkey: script(OURS),
-                },
-                TxOut {
-                    value: SENDER_COIN - PAID - ORIGINAL_FEE,
-                    script_pubkey: script(0xbb),
-                },
-            ],
-        }
+        CASE.original()
     }
 
-    /// The most this wallet may pay toward the fee for its coin.
     fn cap() -> u64 {
-        let rate_kwu = ORIGINAL_FEE * 1000 / original().weight().to_wu();
-        (rate_kwu * P2WPKH_INPUT_WEIGHT_WU).div_ceil(1000)
+        CASE.cap()
     }
 
-    /// A proposal adding our coin and paying us `to_us`, the sender's
-    /// change as in the Original.
     fn proposal(to_us: u64, extra_input: bool) -> BdkPsbt {
-        let o = original();
-        let mut input = vec![txin(outpoint(1, 0), false), txin(outpoint(9, 1), false)];
-        if extra_input {
-            input.push(txin(outpoint(7, 0), false));
-        }
-        let tx = Transaction {
-            version: 2,
-            lock_time: LockTime::ZERO,
-            input,
-            output: vec![
-                TxOut {
-                    value: to_us,
-                    script_pubkey: script(OURS),
-                },
-                o.output[1].clone(),
-            ],
-        };
-        let mut psbt = BdkPsbt::from_unsigned_tx(tx).unwrap();
-        let values = [SENDER_COIN, OUR_COIN, 10_000];
-        for (i, value) in values.iter().take(psbt.inputs.len()).enumerate() {
-            psbt.inputs[i].witness_utxo = Some(TxOut {
-                value: *value,
-                script_pubkey: script(if i == 1 { OURS } else { 0xcc }),
-            });
-        }
-        psbt
+        CASE.proposal(to_us, extra_input)
     }
 
     fn facts(to_us: u64, extra_input: bool) -> Result<ProposalFacts, (&'static str, String)> {
-        let is_mine = |s: &Script| s == script(OURS).as_script();
         proposal_facts(
             &proposal(to_us, extra_input),
             &original(),
@@ -970,5 +1051,96 @@ mod tests {
         assert_eq!(none.fee_contribution_sats, 0);
         same.unsigned_tx.output[0].value = PAID - 1;
         assert!(proposal_facts(&same, &original(), None, &is_mine).is_err());
+    }
+
+    #[test]
+    fn a_fee_share_cap_above_the_payment_and_the_coin_fails_closed() {
+        // About 500 sat/vB on a small payment: the share for our coin could
+        // reach more than the payment and the coin together.
+        let case = Case {
+            sender_coin: SENDER_COIN,
+            paid: 10_000,
+            fee: 70_250,
+            coin: 10_000,
+        };
+        assert!(case.rate_kwu() <= MAX_FEE_RATE.to_sat_per_kwu());
+        assert!(case.cap() > case.paid + case.coin);
+        // Refused whatever the proposal pays us, even all of it: the
+        // floor is never taken as 0.
+        for to_us in [0, case.paid + case.coin] {
+            let (code, why) = case.facts(to_us).unwrap_err();
+            assert_eq!(code, REASON_PROPOSAL_FAILED);
+            assert!(why.contains("more than the Original's"), "{why}");
+        }
+
+        // A cap above the payment alone: the floor holds, but a proposal
+        // paying us less than the coin we add costs us money.
+        let case = Case {
+            coin: OUR_COIN,
+            ..case
+        };
+        let floor = case.paid + case.coin - case.cap();
+        assert!(floor < case.coin);
+        let (code, why) = case.facts(floor).unwrap_err();
+        assert_eq!(code, REASON_PROPOSAL_FAILED);
+        assert!(why.contains("less than the"), "{why}");
+        let ok = case.facts(case.coin).unwrap();
+        assert_eq!(ok.receive_sats, 0);
+        assert_eq!(ok.fee_contribution_sats, case.paid);
+    }
+
+    #[test]
+    fn no_coin_is_added_above_the_highest_fee_rate_and_the_share_stays_bounded() {
+        // Just under 1000 sat/vB: the share is capped at our coin's weight
+        // at that rate, under 68 000 sats.
+        let under = Case {
+            sender_coin: 300_000,
+            paid: 100_000,
+            fee: 140_000,
+            coin: OUR_COIN,
+        };
+        assert!(under.rate_kwu() <= MAX_FEE_RATE.to_sat_per_kwu());
+        let ok = under
+            .facts(under.paid + under.coin - under.cap())
+            .expect("under the ceiling");
+        assert_eq!(ok.fee_contribution_sats, under.cap());
+        assert!(ok.fee_contribution_sats <= 68_000);
+        let most = MAX_FEE_RATE
+            .checked_mul_by_weight(pjb::Weight::from_wu(P2WPKH_INPUT_WEIGHT_WU))
+            .unwrap();
+        assert_eq!(most.to_sat(), 68_000);
+
+        // Above it: refused, even when the sender pays the whole share.
+        let above = Case {
+            fee: 150_000,
+            sender_coin: 310_000,
+            ..under
+        };
+        assert!(above.rate_kwu() > MAX_FEE_RATE.to_sat_per_kwu());
+        for to_us in [
+            above.paid + above.coin - above.cap(),
+            above.paid + above.coin,
+        ] {
+            let (code, why) = above.facts(to_us).unwrap_err();
+            assert_eq!(code, REASON_PROPOSAL_FAILED);
+            assert!(why.contains("sat/vB this wallet ever pays"), "{why}");
+        }
+    }
+
+    #[test]
+    fn an_absurd_fee_is_refused_even_without_a_coin_of_ours() {
+        // The Original proposed as is, with a fee no builder would pay.
+        let case = Case {
+            sender_coin: 3_000_000,
+            paid: PAID,
+            fee: 1_500_000,
+            coin: OUR_COIN,
+        };
+        let mut same = case.proposal(case.paid, false);
+        same.unsigned_tx.input.pop();
+        same.inputs.pop();
+        let (code, why) = proposal_facts(&same, &case.original(), None, &is_mine).unwrap_err();
+        assert_eq!(code, REASON_PROPOSAL_FAILED);
+        assert!(why.contains("absurdly high"), "{why}");
     }
 }

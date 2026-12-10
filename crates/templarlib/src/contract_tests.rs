@@ -8904,13 +8904,23 @@ mod payjoin_send {
 
             /// An Original of `wallet` paying `amount` to `address`, signed.
             fn original_from(wallet: &WalletManager, address: &str, amount: u64) -> BdkPsbt {
+                Self::original_at(wallet, address, amount, 2.0)
+            }
+
+            /// The same at `sat_vb`.
+            fn original_at(
+                wallet: &WalletManager,
+                address: &str,
+                amount: u64,
+                sat_vb: f32,
+            ) -> BdkPsbt {
                 let script = bdk::bitcoin::Address::from_str(address)
                     .unwrap()
                     .assume_checked()
                     .script_pubkey();
                 let mut b = wallet.wallet.build_tx();
                 b.add_recipient(script, amount)
-                    .fee_rate(bdk::FeeRate::from_sat_per_vb(2.0));
+                    .fee_rate(bdk::FeeRate::from_sat_per_vb(sat_vb));
                 let (mut psbt, _) = b.finish().unwrap();
                 assert!(wallet
                     .wallet
@@ -9271,6 +9281,61 @@ mod payjoin_send {
             env.ok("set_utxos_frozen", freeze(&small, false));
             let sent = env.ok("payjoin_receive_finish", ids);
             assert_eq!(sent["state"], json!("proposal_sent"), "{sent}");
+        }
+
+        #[test]
+        fn an_original_above_the_highest_fee_rate_is_paid_the_plain_way() {
+            let (mut env, id, dir, sent) = receiver(&[80_000]);
+            let s = start(&mut env, &id, None);
+            assert_eq!(s["can_contribute"], json!(true));
+            // 1500 sat/vB: above the 1000 sat/vB any builder of this wallet
+            // pays, so its coin would cost more than this wallet ever pays.
+            let payer = Payer::new(&[1_000_000]);
+            let original = Payer::original_at(
+                &payer.wallet,
+                s["address"].as_str().unwrap(),
+                50_000,
+                1_500.0,
+            );
+            Payer::send(&dir, s["uri"].as_str().unwrap(), &original);
+            let ids = ids(&id, &s);
+            let r = env.ok("payjoin_receive_step", ids.clone());
+            assert_eq!(r["state"], json!("failed"), "{r}");
+            assert_eq!(r["reason_code"], json!("proposal_failed"), "{r}");
+            assert!(
+                r["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("sat/vB this wallet ever pays"),
+                "{r}"
+            );
+            assert!(r["proposal"].is_null(), "{r}");
+            let txid = original.unsigned_tx.txid().to_string();
+            assert_eq!(r["original_txid"], json!(txid));
+
+            // Nothing signed, nothing held.
+            let file: Value =
+                serde_json::from_str(&std::fs::read_to_string(file_of(&env, &id, &r)).unwrap())
+                    .unwrap();
+            assert!(!file["log"].to_string().contains("FinalizedProposal"));
+            let utxos = env.ok("list_utxos", json!({ "wallet_id": id, "chain": "BTC" }));
+            assert!(utxos
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|u| u["reserved"] == json!(false)));
+            no_network(&mut env);
+            let err = env.err("payjoin_receive_finish", ids.clone());
+            assert!(err.starts_with("PAYJOIN_STATE: "), "{err}");
+
+            // Paid the plain way.
+            let fb = env.ok("payjoin_receive_fallback", ids.clone());
+            assert_eq!(fb["txid"], json!(txid));
+            let txs = sent.lock().unwrap().clone();
+            assert_eq!(txs.len(), 1);
+            assert_eq!(txs[0].txid().to_string(), txid);
+            let listed = env.ok("payjoin_receive_list", json!({ "wallet_id": id }));
+            assert_eq!(listed[0]["state"], json!("paid_original"), "{listed}");
         }
 
         /// A session at `request_ready`, its payer and the Original.

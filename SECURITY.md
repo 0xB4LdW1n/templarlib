@@ -165,7 +165,13 @@ made). Only single-signature software wallets receive this way.
   (`BtcHolds`), and that the proposal spends the Original's inputs and
   that coin only and pays this wallet at least what the Original paid
   plus the whole coin, minus a fee share capped at the coin's weight
-  (272 wu) at the Original's fee rate. A failed check signs nothing.
+  (272 wu) at the Original's fee rate. The sender picks that rate, so it
+  is held to the most any builder of this wallet pays, 1000 sat/vB: the
+  share is at most 68 000 sats, and never more than the payment itself;
+  the proposal's fee also passes the builders' absurd-fee guard. Every
+  bound fails closed: an overflow or a cap above the payment and the coin
+  is a refusal, never a lower floor. A failed check signs nothing, and
+  the Original still pays the plain way.
 - **The fallback.** The sender's Original, once it passed the checks, is
   stored and stays broadcastable (`payjoin_receive_fallback`) whatever
   happens to the payjoin; the coin added is held from the moment the
