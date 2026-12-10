@@ -49,8 +49,9 @@ with 0, any release may change the method contract.
   previews, unsigned and hardware PSBTs, consolidation, fee bumps, CPFP,
   peg deposits, a second `payjoin_start`) and refused when picked by hand,
   named by a PSBT to sign or broadcast, or under an RBF or cancel, with
-  `PAYJOIN_RESERVED`. Held in every state but `completed` and `fallback`,
-  released when the session settles or is forgotten; not frozen coins.
+  `PAYJOIN_RESERVED`. Held in every state but `completed`, `fallback` and
+  `cancelled`, released when the session settles or is forgotten; not
+  frozen coins.
   `list_utxos` rows gain `reserved: bool`.
 - Payjoin sessions read the wallet's synced history before `payjoin_step`,
   `payjoin_finish`, `payjoin_fallback` and `payjoin_forget`: the Original
@@ -68,6 +69,22 @@ with 0, any release may change the method contract.
   carries its code.
 - The session object gains `original: {inputs, outputs, fee_sats}`, the
   Original as signed in the proposal's io shape (`is_mine` on each row).
+- Cancelling a payjoin send after its Original left the device:
+  `payjoin_cancel_preview {wallet_id, id, fee_rate?}` builds (and keeps)
+  a transaction spending every input of the Original, and nothing else,
+  to one fresh internal address, at a fee that replaces the Original
+  (BIP 125: at least its fee plus 1 sat/vB of the new size, and a
+  strictly higher rate; a lower `fee_rate` is refused); `payjoin_cancel
+  {wallet_id, id, signed_psbt?}` signs it (or takes it signed elsewhere:
+  it must be that transaction) and broadcasts it. The session ends in
+  the new state `cancelled` (reason code `cancelled` when none was set),
+  `txid` the cancellation's, coins released, and can be forgotten. A
+  failed broadcast leaves the session as it was with `last_error`; the
+  signed cancellation is kept and sent again as is. A confirmed Original
+  (or payjoin) turns `cancelled` into `fallback` (`original_seen`) or
+  `completed`. `templar-core`: `WalletManager::create_void`,
+  `CancelBuild`, `cancel_floor` (`create_rbf_cancel` now shares its
+  builder), `REASON_CANCELLED`.
 - `templar-core`: `bitcoin::payjoin` (URI parsing, the v1/v2 sender
   rounds, `check_proposal`), `http::send_bytes`,
   `WalletManager::own_utxo` and `restore_own_psbt_data`;

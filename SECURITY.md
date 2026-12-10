@@ -82,9 +82,10 @@ parties the user does not control. What each one learns:
   any time; that is what BIP 78 asks of it when a payjoin does not happen.
   It is the payment the user agreed to, so the sender loses nothing, but
   once the Original has left the device the session is not over until
-  one of the two transactions is broadcast: `payjoin_forget` is refused
-  (`PAYJOIN_ORIGINAL_EXPOSED`) until the session is `completed` or
-  `fallback`, or another transaction has spent its coins.
+  one of the two transactions is broadcast, or a cancellation spends its
+  coins back to the wallet: `payjoin_forget` is refused
+  (`PAYJOIN_ORIGINAL_EXPOSED`) until the session is `completed`,
+  `fallback` or `cancelled`, or another transaction has spent its coins.
 - **A v1 receiver's endpoint** (`pj=`, HTTPS or `.onion` only) sees the
   sender's IP address and the Original in the clear inside TLS.
 - **A v2 OHTTP relay** sees the sender's IP address and which directory
@@ -107,19 +108,34 @@ transaction on chain, the Original's coins are reserved: no other
 transaction of the wallet may spend them (`PAYJOIN_RESERVED`), so a
 receiver that broadcasts the Original late never meets a double spend
 from the sender's side. They are released only when the session is
-`completed` or `fallback`, or forgotten before the Original left the
-device (or after another transaction spent them, below). A v2 session forgotten after its Original was posted would leave
+`completed`, `fallback` or `cancelled`, or forgotten before the Original
+left the device (or after another transaction spent them, below). A v2 session forgotten after its Original was posted would leave
 the receiver holding a fully signed Original that it can broadcast at any
 time (inherent to BIP 77 and BIP 78) while the wallet believed the coins
 free; releasing them then is unsafe, which is why `payjoin_forget`
 refuses it (`PAYJOIN_ORIGINAL_EXPOSED`) and the exits are
-`payjoin_finish` and `payjoin_fallback`. The one other way out is when
+`payjoin_finish`, `payjoin_fallback` and `payjoin_cancel`. The one other way out is when
 the wallet's synced history shows a coin of the Original spent by a transaction that is
 neither the Original nor the payjoin: neither can confirm then, and the
 coins are spent anyway. The same history check records a session as
 `fallback` or `completed` when the Original or the payjoin is already
 there, without broadcasting. A session file that cannot be read holds
 nothing (it is skipped and logged).
+
+**Cancelling an exposed Original.** `payjoin_cancel` voids the Original
+the receiver may hold by spending all its inputs, and nothing else, back
+to one fresh internal address, at a fee that replaces the Original under
+BIP 125 (more in total by at least 1 sat/vB of its own size, and a
+strictly higher rate), so a node that has the Original takes the
+cancellation and one that has the cancellation refuses the Original. It
+is a race, not a deletion: an Original already mined, or mined before the
+cancellation propagates, is the payment; the history check then turns
+the session from `cancelled` to `fallback` (`original_seen`). Only the
+session's own cancellation may spend its reserved coins; frozen coins
+stay refused. The signed cancellation is written to the session file
+before it is broadcast, so a lost answer is recognised in the history and
+a retry sends the same transaction instead of signing a second one. The
+session file then holds that signed transaction too.
 
 **The fallback guarantee.** `payjoin_start` signs and stores the
 Original before anything is sent, and keeps it until the session settles.
