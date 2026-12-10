@@ -186,6 +186,33 @@ cargo test -p templarlib live_testlab_payjoin -- --ignored --nocapture
 Each of A's polls waits up to 30 s at the directory. Last run: 2026-12-10,
 payjoin-mailroom 0.1.3, passed.
 
+### Paying a link from another receiver
+
+| Test | Crate | What it proves |
+|---|---|---|
+| `live_testlab_payjoin_v2_pays_a_given_link` | templarlib | the engine pays a payjoin link it did not make: a fresh wallet joins the lab, gets 0.002 BTC, and pays `TEMPLAR_LIVE_PAYJOIN_URI` with `payjoin_start`, `payjoin_step` and `payjoin_finish`; the proposal holds a coin that is not the wallet's, and after a block the `list_activity` row has `payjoin: true` |
+
+The link comes from a receiver that stays running on the same regtest, for
+example [payjoin-cli](https://github.com/payjoin/rust-payjoin/tree/master/payjoin-cli)
+(`payjoin-cli receive 60000`) on a funded wallet of the scratch lab's
+bitcoind. The engine goes through its configured relays: leave
+`TEMPLAR_PAYJOIN_OHTTP_RELAYS` unset to prove the defaults against a public
+directory. A link is good for one payment.
+
+| Variable | Effect |
+|---|---|
+| `TEMPLAR_LIVE_TESTLAB_URL` | the scratch lab's base URL (required) |
+| `TEMPLAR_LIVE_PAYJOIN_URI` | the receiver's `bitcoin:…?pj=…` link (required) |
+
+```bash
+TEMPLAR_LIVE_TESTLAB_URL=http://127.0.0.1:<scratch lab port> \
+TEMPLAR_LIVE_PAYJOIN_URI='<link>' \
+cargo test -p templarlib live_testlab_payjoin_v2_pays_a_given_link -- --ignored --nocapture
+```
+
+Last run: 2026-12-10, payjoin-cli 1.0.0 as receiver, directory
+`https://payjo.in`, the engine's default relays, passed.
+
 ## Against SideSwap's public testnet API
 
 | Test | Crate | What it proves |

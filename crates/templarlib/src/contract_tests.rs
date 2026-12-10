@@ -8292,6 +8292,76 @@ mod payjoin_send {
         assert!(a.ok("payjoin_forget", ids).is_null());
     }
 
+    /// The engine pays a payjoin link made by someone else's receiver on a
+    /// scratch lab's Bitcoin regtest, e.g. `payjoin-cli receive` on the lab's
+    /// bitcoind, left running: a fresh wallet joins the lab, gets 0.002 BTC,
+    /// and pays the link with `payjoin_start`, `payjoin_step` and
+    /// `payjoin_finish`, through the relays the engine is configured with
+    /// (its defaults unless `TEMPLAR_PAYJOIN_OHTTP_RELAYS` is set). The
+    /// proposal must add a coin that is not ours. See
+    /// docs/guides/LIVE_TESTS.md.
+    #[test]
+    #[ignore = "needs a scratch Templar testlab and a payjoin link from a running receiver (TEMPLAR_LIVE_TESTLAB_URL, TEMPLAR_LIVE_PAYJOIN_URI)"]
+    fn live_testlab_payjoin_v2_pays_a_given_link() {
+        let need = |name: &str| {
+            std::env::var(name)
+                .unwrap_or_else(|_| panic!("{name} is not set (docs/guides/LIVE_TESTS.md)"))
+        };
+        let lab = need("TEMPLAR_LIVE_TESTLAB_URL")
+            .trim_end_matches('/')
+            .to_string();
+        let uri = need("TEMPLAR_LIVE_PAYJOIN_URI");
+        let mine = || {
+            super::lab_post(
+                &format!("{lab}/admin/api/mine"),
+                json!({ "chain": "bitcoin", "blocks": 1 }),
+            );
+        };
+
+        let mut a = super::LabWallet::join(&lab, "Live payjoin sender");
+        let a_addr = a.address("BTC");
+        super::lab_post(
+            &format!("{lab}/admin/api/send"),
+            json!({ "network": "bitcoin-regtest", "address": a_addr, "amount": "0.002" }),
+        );
+        mine();
+        a.wait_balance("BTC", "sender funded", |x| x == 200_000);
+
+        let s = a.ok("payjoin_start", json!({ "uri": uri, "fee_rate": 2.0 }));
+        let amount = s["amount_sats"].as_i64().unwrap();
+        let ids = json!({ "id": s["id"] });
+        // Each step waits up to 30 s at the directory.
+        let mut ready = Value::Null;
+        for _ in 0..6 {
+            ready = a.ok("payjoin_step", ids.clone());
+            if ready["state"] == json!("proposal_ready") {
+                break;
+            }
+        }
+        assert_eq!(ready["state"], json!("proposal_ready"), "{ready}");
+        let inputs = ready["proposal"]["inputs"].as_array().unwrap();
+        assert!(
+            inputs.iter().any(|i| i["is_mine"] == json!(false)),
+            "the receiver added no coin: {ready}"
+        );
+        eprintln!("[live] proposal: {}", ready["proposal"]);
+        let done = a.ok("payjoin_finish", ids.clone());
+        let txid = done["txid"].as_str().unwrap().to_string();
+        eprintln!("[live] payjoin {txid} broadcast");
+        mine();
+        let a_after = a.wait_balance("BTC", "sender paid", |x| x < 200_000 - amount);
+        eprintln!("[live] sender balance {a_after}");
+        let history = a.ok("list_activity", json!({}));
+        let row = history
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["txid"] == json!(txid))
+            .expect("payjoin in history");
+        assert_eq!(row["payjoin"], json!(true), "{row}");
+        assert!(a.ok("payjoin_forget", ids).is_null());
+    }
+
     // ── Fee allowance ────────────────────────────────────────────────────
 
     #[test]
