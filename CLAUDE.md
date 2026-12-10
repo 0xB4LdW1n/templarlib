@@ -10,7 +10,12 @@ contract: [docs/API.md](docs/API.md).
 BDK 0.30 keeps `RefCell`s inside its wallet. While a sync runs, no other
 method may touch the same wallet. The whole engine therefore sits behind one
 `Mutex<AppState>` (`crates/templarlib/src/lib.rs`), and every call holds it
-for its full duration.
+for its full duration, with one named exception: `payjoin_step` builds its
+request and applies the answer under the lock, and sends the request without
+it (no wallet access, no `AppState`, no thread while unlocked; see
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#payjoin-rounds-and-the-lock),
+"Payjoin rounds and the lock"). It is the only exception; a new one needs the
+owner's decision.
 
 - Never call into a `WalletManager` outside `TemplarLib::call`, and never
   hand a reference to `AppState`, a `WalletManager` or a
@@ -77,11 +82,17 @@ and XChaCha20-Poly1305 (`crates/templar-core/src/vault.rs`).
 
 The frozen set lives on the registry entry (`WalletEntry.frozen`,
 `crates/templar-core/src/frozen.rs`). Every transaction builder takes it
-(`AppState::frozen_on`): BDK leaves the coins out as unspendable, LWK
+(`AppState::frozen_on`; on Bitcoin through `BtcHolds`, below): BDK leaves the
+coins out as unspendable, LWK
 through `set_wallet_utxos` where LWK allows it (payments that move only
 L-BTC) and refuses otherwise. Every signer runs `refuse_frozen_inputs`
 before a key touches the transaction, including PSBTs and PSETs built by
 someone else. A new spend or sign path must do both.
+
+- On Bitcoin, builders and signers take `BtcHolds`
+  (`crates/templarlib/src/handlers/holds.rs`): the frozen coins plus the
+  coins reserved by open payjoin sessions (`PAYJOIN_RESERVED`). A new
+  Bitcoin spend or sign path must use `BtcHolds`, not `frozen_on` alone.
 
 ## 6. Test networks only
 
@@ -117,8 +128,8 @@ default, or a setting that unlocks one.
 
 ## 7. Feature gates
 
-`hardware` and `protocol` are both default and both optional. CI builds
-with them off; a change must too:
+`hardware`, `protocol` and `payjoin` are all default and all optional. CI
+builds with them off; a change must too:
 
 ```bash
 cargo check  --locked -p templar-core --no-default-features
@@ -132,6 +143,9 @@ cargo clippy --locked -p templarlib --no-default-features --all-targets -- -D wa
 - `protocol` off: `liquid::protocol` and the three methods
   `get_protocol_escrow_xpub`, `protocol_check_pset`,
   `protocol_is_check_pset` are **absent** from `METHODS` and from dispatch.
+- `payjoin` off: the `payjoin` crate, `bitcoin::payjoin`, and the methods
+  `parse_bitcoin_uri` and `payjoin_*` are **absent** from `METHODS` and from
+  dispatch.
 - Gate a feature's method name in `METHODS`, its dispatch arm, its
   handler and its tests together; only the plain DTOs in `types.rs` may
   stay ungated.
@@ -148,9 +162,13 @@ decode these shapes by key name.
 - Never rename or remove a response key, or change its type. Add new keys
   with `#[serde(default)]` on the DTO so older payloads still decode.
 - Error strings that start with a tag (`HW_UNSUPPORTED:`,
-  `LIQUID_HW_UNSUPPORTED:`, and the hardware tags `HWI_MISSING`,
+  `LIQUID_HW_UNSUPPORTED:`, the hardware tags `HWI_MISSING`,
   `HWI_PERMISSION`, `DEVICE_NOT_READY`, `DEVICE_NOT_FOUND`,
-  `SIGNING_FAILED`) are matched by hosts. Keep the tag; the text after it may change.
+  `SIGNING_FAILED`, and the payjoin tags `PAYJOIN_INVALID_URI`,
+  `PAYJOIN_WRONG_NETWORK`, `PAYJOIN_AMOUNT`, `PAYJOIN_NEEDS_SIGNED_PSBT`,
+  `PAYJOIN_INVALID_PSBT`, `PAYJOIN_NOT_FOUND`, `PAYJOIN_STATE`,
+  `PAYJOIN_BUSY`, `PAYJOIN_NO_RELAY`, `PAYJOIN_ORIGINAL_EXPOSED`,
+  `PAYJOIN_RESERVED`) are matched by hosts. Keep the tag; the text after it may change.
 - `version` answers before the startup-error gate; every other method fails
   with the startup error when the data directory is locked by another
   process or the registry is unreadable. Keep both.
@@ -171,7 +189,9 @@ put in an error message or in a panic message:
 - Templar Protocol bearer tokens, one-time link secrets, challenge
   signatures and proof PSETs;
 - whole responses of `get_mnemonic`, `get_private_key`, `export_vault_key`
-  and `verify_backup` parameters.
+  and `verify_backup` parameters;
+- a payjoin `pj` URL (its path and fragment carry the receiver's mailbox
+  and keys), a PSBT, or a payjoin session file.
 
 Logging a data directory path, a network name, a wallet count or a txid is
 fine.
