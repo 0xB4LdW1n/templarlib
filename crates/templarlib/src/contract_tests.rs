@@ -6607,7 +6607,7 @@ mod payjoin_send {
     use super::*;
 
     /// The keys of a payjoin session object (docs/API.md).
-    const SESSION_KEYS: [&str; 17] = [
+    const SESSION_KEYS: [&str; 18] = [
         "id",
         "version",
         "state",
@@ -6625,6 +6625,7 @@ mod payjoin_send {
         "last_error",
         "reason",
         "original_exposed",
+        "fee_allowance_sats",
     ];
 
     /// The receiver's wallet: another BIP39 test vector.
@@ -7792,6 +7793,167 @@ mod payjoin_send {
             .expect("payjoin in history");
         assert_eq!(row["payjoin"], json!(true), "{row}");
         assert!(a.ok("payjoin_forget", ids).is_null());
+    }
+
+    // ── Fee allowance ────────────────────────────────────────────────────
+
+    #[test]
+    fn a_preview_tells_the_fee_allowance_the_session_offers() {
+        let (mut env, id) = funded_env(&[100_000]);
+        let payee = Payee::new();
+        let uri = payee.v1_uri(60_000);
+        let preview = |env: &mut TestEnv, address: &str, amount: u64, uri: Option<&str>| {
+            env.ok(
+                "preview_transaction",
+                json!({ "wallet_id": id, "asset_id": "BTC", "address": address,
+                        "amount_sats": amount, "fee_rate": 2.0, "payjoin_uri": uri }),
+            )
+        };
+
+        let plain = preview(&mut env, &payee.address, 60_000, None);
+        assert_keys(
+            "preview_transaction",
+            &plain,
+            &[
+                "chain",
+                "recipient_address",
+                "amount_display",
+                "fee_sats",
+                "fee_display",
+                "total_display",
+                "fee_rate",
+                "vsize_est",
+                "inputs",
+                "outputs",
+                "payjoin_fee_allowance_sats",
+            ],
+        );
+        assert!(plain["payjoin_fee_allowance_sats"].is_null(), "{plain}");
+
+        let with = preview(&mut env, &payee.address, 60_000, Some(&uri));
+        let allowance = with["payjoin_fee_allowance_sats"]
+            .as_i64()
+            .expect("a number");
+        let change = with["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["is_change"] == json!(true))
+            .expect("change")["amount_sats"]
+            .as_i64()
+            .unwrap();
+        // About one input at 2 sat/vB, and less than the change.
+        assert!(
+            (100..=300).contains(&allowance) && allowance < change,
+            "{with}"
+        );
+        // Nothing else changes.
+        assert_eq!(with["fee_sats"], plain["fee_sats"]);
+        assert_eq!(with["inputs"], plain["inputs"]);
+
+        // The session built from the same coin offers exactly that, and
+        // says so to the receiver.
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let log = urls.clone();
+        env.state.payjoin_transport = Some(Arc::new(move |req: &HttpRequest| {
+            log.lock().unwrap().push(req.url.clone());
+            Err("unreachable".to_string())
+        }));
+        let s = start_v1(&mut env, &id, &payee);
+        assert_eq!(s["fee_allowance_sats"], json!(allowance), "{s}");
+        // The prediction behind it bounds the signed Original from above.
+        let file: Value = serde_json::from_str(
+            &std::fs::read_to_string(session_file(&env, &id, s["id"].as_str().unwrap())).unwrap(),
+        )
+        .unwrap();
+        let original =
+            WalletManager::psbt_from_base64(file["original_psbt"].as_str().unwrap()).unwrap();
+        let btc = env.state.bitcoin.as_ref().unwrap();
+        let (predicted, heaviest) = btc.signed_weight_estimate(&original).unwrap();
+        let actual = original.clone().extract_tx().weight().to_wu();
+        assert!(
+            predicted >= actual && predicted - actual <= 4,
+            "{predicted} vs {actual}"
+        );
+        assert_eq!(heaviest, 272, "one P2WPKH input, 72-byte signature");
+        env.ok("payjoin_step", json!({ "wallet_id": id, "id": s["id"] }));
+        let url = urls.lock().unwrap()[0].clone();
+        assert!(
+            url.contains(&format!("maxadditionalfeecontribution={allowance}")),
+            "{url}"
+        );
+        assert!(
+            env.ok("payjoin_list", json!({ "wallet_id": id }))[0]["fee_allowance_sats"]
+                == json!(allowance)
+        );
+    }
+
+    #[test]
+    fn a_preview_without_a_fitting_payjoin_uri_has_no_allowance() {
+        let (mut env, id) = funded_env(&[100_000]);
+        let payee = Payee::new();
+        let other = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+        let base = json!({ "wallet_id": id, "asset_id": "BTC", "address": payee.address,
+                           "amount_sats": 60_000, "fee_rate": 2.0 });
+        let plain = env.ok("preview_transaction", base.clone());
+        let with = |uri: Value| {
+            let mut p = base.clone();
+            p["payjoin_uri"] = uri;
+            p
+        };
+        let expired_v2 = "bitcoin:2N47mmrWXsNBvQR6k78hWJoTji57zXwNcU7?pjos=0&pj=HTTPS://PAYJO.IN/TXJCGKTKXLUUZ%23EX1WKV8CEC-OH1QYPM59NK2LXXS4890SUAXXYT25Z2VAPHP0X7YEYCJXGWAG6UG9ZU6NQ-RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV";
+        for uri in [
+            json!("hello"),
+            json!(""),
+            json!(42),
+            // No pj, another payee, another amount, mainnet, expired.
+            json!(format!("bitcoin:{}?amount=0.0006", payee.address)),
+            json!(format!("bitcoin:{other}?amount=0.0006&pj={V1_ENDPOINT}")),
+            json!(payee.v1_uri(50_000)),
+            json!("bitcoin:bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq?amount=0.0006&pj=https://payee.example/pj"),
+            json!(expired_v2),
+        ] {
+            let params = with(uri.clone());
+            if uri.is_string() {
+                let preview = env.ok("preview_transaction", params);
+                assert!(preview["payjoin_fee_allowance_sats"].is_null(), "{uri}: {preview}");
+                assert_eq!(preview["fee_sats"], plain["fee_sats"], "{uri}");
+                assert_eq!(preview["outputs"].as_array().unwrap().len(), 2, "{uri}");
+            } else {
+                // Not a string at all: the params do not decode, as any
+                // other mistyped parameter.
+                env.err("preview_transaction", params);
+            }
+        }
+
+        // Two recipients, or MAX: payjoin_start cannot pay either.
+        let two = env.ok(
+            "preview_transaction",
+            json!({ "wallet_id": id, "asset_id": "BTC", "fee_rate": 2.0,
+                    "payjoin_uri": payee.v1_uri(30_000),
+                    "outputs": [
+                        { "address": payee.address, "amount_sats": 30_000 },
+                        { "address": other, "amount_sats": 10_000 },
+                    ] }),
+        );
+        assert!(two["payjoin_fee_allowance_sats"].is_null(), "{two}");
+        let max = env.ok(
+            "preview_transaction",
+            json!({ "wallet_id": id, "asset_id": "BTC", "fee_rate": 2.0,
+                    "payjoin_uri": format!("bitcoin:{}?pj=https://payee.example/pj", payee.address),
+                    "outputs": [{ "address": payee.address, "amount_sats": 0, "send_max": true }] }),
+        );
+        assert!(max["payjoin_fee_allowance_sats"].is_null(), "{max}");
+
+        // A payment that leaves no change: a payjoin, but nothing offered.
+        let all = env.ok(
+            "preview_transaction",
+            json!({ "wallet_id": id, "asset_id": "BTC", "address": payee.address,
+                    "amount_sats": 99_700, "fee_rate": 2.0,
+                    "payjoin_uri": payee.v1_uri(99_700) }),
+        );
+        assert_eq!(all["outputs"].as_array().unwrap().len(), 1, "{all}");
+        assert_eq!(all["payjoin_fee_allowance_sats"], json!(0), "{all}");
     }
 
     // ── Reserved coins ───────────────────────────────────────────────────

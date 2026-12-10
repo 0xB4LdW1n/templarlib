@@ -120,7 +120,9 @@ beside a joined lab's regtest, else `testnet`), `balance_sats: int`, `tx_count: 
 **TxPreview** (`TxPreviewDto`): `chain: "bitcoin" | "liquid"`,
 `recipient_address`, `amount_display`, `fee_sats: int`, `fee_display`,
 `total_display`, `fee_rate: f64` (0 on Liquid), `vsize_est: int`,
-`inputs: [TxIo]`, `outputs: [TxIo]`. **TxIo**: `outpoint: string?` (inputs
+`inputs: [TxIo]`, `outputs: [TxIo]`, `payjoin_fee_allowance_sats: int?`
+(see [`preview_transaction`](#preview_transaction); null otherwise).
+**TxIo**: `outpoint: string?` (inputs
 only), `address`, `amount_sats: int`, `is_change: bool`, `asset_id?`,
 `ticker?`, `amount_display?`, `metadata_source?` (Liquid outputs of a
 send preview: who named the asset, see [Asset names](#asset-names)).
@@ -893,6 +895,21 @@ txid. Errors: as above, plus signing and broadcast errors.
 | `address` | string | no | legacy single recipient |
 | `amount_sats` | int | no | legacy single amount |
 | `utxos` | [string]? | no | coins to spend (manual coin control); absent = automatic |
+| `payjoin_uri` | string | no | **[payjoin]** the URI this payment is for; see below |
+
+With `payjoin_uri`, the preview also answers
+`payjoin_fee_allowance_sats`: the most the receiver may take from this
+wallet's change toward the fee of the input it adds if it joins, i.e. the
+`fee_allowance_sats` that [`payjoin_start`](#payjoin_start) offers for this
+same build (same coins, same fee rate). A host shows it before any
+signature ("if they join: fee up to +N sats"). It is a number only when
+the URI reads on this network, has a `pj` endpoint that has not expired,
+pays an address that is not this wallet's, and the payment is exactly one
+recipient, not MAX, paying that address the URI's amount (if it names
+one) on `BTC`; `0` when the build has no change. Otherwise it is null,
+and a `payjoin_uri` that does not fit, or does not parse, changes nothing
+else: the preview never fails because of it. Without the `payjoin`
+feature the parameter is ignored and the key is always null.
 
 Returns: **TxPreview**. Errors: `No outputs given`; `Every output needs an
 address`; `Every output needs a non-zero amount (or MAX)`; `Only one output
@@ -1005,7 +1022,10 @@ shown), `original_txid: string`, `original_fee_sats: int`,
 not get through; the session is otherwise unchanged and the call can be
 repeated), `reason: string?` (why it `failed` or `expired`),
 `original_exposed: bool` (the Original has left this device; see
-`payjoin_forget`).
+`payjoin_forget`), `fee_allowance_sats: int` (the most the receiver may
+take from this wallet's change toward the fee of the input it adds, BIP 78
+`maxadditionalfeecontribution`; 0 without change; what
+`preview_transaction` showed for the same build).
 
 **PayjoinProposal**: `inputs: [PayjoinIo]`, `outputs: [PayjoinIo]`,
 `receiver_inputs: int`, `fee_sats: int` (of the payjoin),
@@ -1102,10 +1122,15 @@ Without `signed_psbt` the Original is built like `send_transaction`
 (frozen coins left out, RBF signalled) and signed with the keys on this
 device. With it, the PSBT must be fully signed (it is finalized here),
 pay the URI's address exactly the amount once, and spend only unspent,
-unfrozen coins of this wallet that no other session holds. The engine offers the receiver, from the
-change output, at most the Original's fee rate times one input's weight
-toward the extra fee (nothing when there is no change), and honours
-`pjos=0` in both versions.
+unfrozen coins of this wallet that no other session holds. The engine
+offers the receiver, from the change output (the first output paying this
+wallet), `fee_allowance_sats` toward the extra fee: the Original's fee
+rate over its weight as the wallet predicts it once signed (73-byte
+signatures, the estimate BDK picks coins with), times the heaviest of its
+inputs, rounded up, at most the change, nothing without change. The same
+function answers `preview_transaction`'s `payjoin_fee_allowance_sats`, so
+the figure shown before signing is the one offered. `pjos=0` is honoured
+in both versions.
 
 Returns: **PayjoinSession**; its Original's coins are now reserved.
 Errors: the tags above (`PAYJOIN_RESERVED` for a coin another session

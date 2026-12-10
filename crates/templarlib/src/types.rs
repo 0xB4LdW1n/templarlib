@@ -27,6 +27,11 @@ pub struct TxPreviewDto {
     /// All outputs including change (flagged via `is_change`).
     #[serde(default)]
     pub outputs: Vec<TxIoDto>,
+    /// With `payjoin_uri`: the fee contribution `payjoin_start` would offer
+    /// the receiver for this build (sats it may take from the change if it
+    /// joins). Null without one, on Liquid, or when the URI does not fit.
+    #[serde(default)]
+    pub payjoin_fee_allowance_sats: Option<i64>,
 }
 
 /// One input or output of a previewed transaction, for the review diagram.
@@ -97,6 +102,10 @@ pub struct PreviewTxParams {
     /// Manual coin control: outpoints ("txid:vout") to spend. None = auto.
     #[serde(default)]
     pub utxos: Option<Vec<String>>,
+    /// A payjoin URI this payment would be made to (Bitcoin): the preview
+    /// then carries `payjoin_fee_allowance_sats`. Never makes it fail.
+    #[serde(default)]
+    pub payjoin_uri: Option<String>,
 }
 
 /// One recipient of a transaction (multi-output sends).
@@ -1312,4 +1321,10 @@ pub struct PayjoinSessionDto {
     /// forgotten until it is `completed` or `fallback`.
     #[serde(default)]
     pub original_exposed: bool,
+    /// Most the receiver may take from this wallet's change toward the fee
+    /// of the input it adds (BIP 78 `maxadditionalfeecontribution`); 0 when
+    /// the Original has no change. What `preview_transaction` showed as
+    /// `payjoin_fee_allowance_sats` for the same build.
+    #[serde(default)]
+    pub fee_allowance_sats: i64,
 }

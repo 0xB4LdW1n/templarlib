@@ -952,6 +952,31 @@ impl WalletManager {
         self.wallet.get_utxo(*outpoint).ok().flatten()
     }
 
+    /// The weight `psbt`'s transaction will have once every input is
+    /// signed, and the weight of its heaviest input, as BDK predicts them
+    /// when it picks coins: each input's largest satisfaction under its
+    /// keychain's descriptor (73-byte signatures). An estimate from above,
+    /// the same before and after signing. `None` when an input is not a
+    /// coin of this wallet.
+    pub fn signed_weight_estimate(&self, psbt: &PartiallySignedTransaction) -> Option<(u64, u64)> {
+        let mut satisfactions = Vec::with_capacity(psbt.unsigned_tx.input.len());
+        for txin in &psbt.unsigned_tx.input {
+            let utxo = self.own_utxo(&txin.previous_output)?;
+            let descriptor = self.wallet.get_descriptor_for_keychain(utxo.keychain);
+            let weight = descriptor.max_weight_to_satisfy().ok()? as u64;
+            satisfactions.push((weight, descriptor.desc_type().segwit_version().is_some()));
+        }
+        // An unsigned input weighs 164 wu (outpoint, sequence, empty
+        // scriptSig). Signed, a segwit transaction adds its marker and flag
+        // (2 wu) and every input its witness count (1 wu, even when empty).
+        let segwit = satisfactions.iter().any(|(_, s)| *s);
+        let per_input = u64::from(segwit);
+        let unsigned = psbt.unsigned_tx.weight().to_wu();
+        let added: u64 = satisfactions.iter().map(|(w, _)| w + per_input).sum();
+        let heaviest = satisfactions.iter().map(|(w, _)| *w).max()?;
+        Some((unsigned + 2 * per_input + added, 164 + per_input + heaviest))
+    }
+
     /// Gives every input that spends one of this wallet's coins, and every
     /// output that pays it, the data a signer needs, from the wallet's own
     /// database: the previous transaction and output, the key origins and

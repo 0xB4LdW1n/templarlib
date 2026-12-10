@@ -341,38 +341,47 @@ impl SessionPersister for EventLog {
     }
 }
 
-/// Weight of one input as it spends in `psbt` (finalized): its scriptSig
-/// and witness, plus outpoint, sequence and the scriptSig length.
-fn finalized_input_weight(input: &pjb::psbt::Input) -> Option<pjb::Weight> {
-    let witness: Vec<usize> = input
-        .final_script_witness
-        .as_ref()
-        .map(|w| w.iter().map(|e| e.len()).collect())
-        .unwrap_or_default();
-    let script_sig = input.final_script_sig.as_ref().map_or(0, |s| s.len());
-    if witness.is_empty() && script_sig == 0 {
-        return None;
+/// The fee contribution BIP 78 recommends a sender offer: the Original's
+/// fee rate (`fee_sats` over `signed_weight_wu`, in sat/kwu rounded down)
+/// times the weight of one of its inputs (`input_weight_wu`), rounded up,
+/// taken from this wallet's change (`change_sats`) and never more than it
+/// holds. Zero without change. The weights are the wallet's prediction
+/// (`WalletManager::signed_weight_estimate`), so the figure a preview shows
+/// before any signature is the one `payjoin_start` offers for that build.
+pub fn fee_allowance(
+    fee_sats: u64,
+    signed_weight_wu: u64,
+    input_weight_wu: u64,
+    change_sats: Option<u64>,
+) -> u64 {
+    let Some(change) = change_sats else {
+        return 0;
+    };
+    if signed_weight_wu == 0 {
+        return 0;
     }
-    let prediction = pjb::transaction::InputWeightPrediction::new(script_sig, witness);
-    Some(prediction.weight() + pjb::Weight::from_non_witness_data_size(32 + 4 + 4))
+    let rate = pjb::Amount::from_sat(fee_sats) / pjb::Weight::from_wu(signed_weight_wu);
+    rate.checked_mul_by_weight(pjb::Weight::from_wu(input_weight_wu))
+        .unwrap_or(pjb::Amount::ZERO)
+        .to_sat()
+        .min(change)
 }
 
 /// Starts the sender for `uri` around `original`, a fully signed Original
 /// PSBT of this wallet that pays the URI's address exactly `amount_sats`.
 ///
-/// The fee contribution follows BIP 78's recommendation: the Original's
-/// own fee rate times the weight of one of this wallet's inputs, taken from
-/// `change_index` (this wallet's change; none = no contribution) and never
-/// more than that output holds. The minimum fee rate asked of the payjoin
-/// is the Original's rate, or `fee_rate_sat_vb` if lower. The receiver's
-/// `pjos` is honoured in both versions: with `pjos=0` it may not touch its
-/// own output (the crate would otherwise always allow it in v2).
+/// `contribution` is the fee contribution offered and the output it comes
+/// from (this wallet's change; see [`fee_allowance`]); none or zero = no
+/// contribution. The minimum fee rate asked of the payjoin is the
+/// Original's rate, or `fee_rate_sat_vb` if lower. The receiver's `pjos` is
+/// honoured in both versions: with `pjos=0` it may not touch its own output
+/// (the crate would otherwise always allow it in v2).
 pub fn start_sender(
     uri: &str,
     network: Network,
     original: &BdkPsbt,
     amount_sats: u64,
-    change_index: Option<usize>,
+    contribution: Option<(u64, usize)>,
     fee_rate_sat_vb: f32,
 ) -> Result<Started, String> {
     let pj = pj_uri(uri, network)?;
@@ -385,34 +394,18 @@ pub fn start_sender(
     let requested = pjb::FeeRate::from_sat_per_kwu((f64::from(fee_rate_sat_vb) * 250.0) as u64);
     let min_fee_rate = original_rate.min(requested);
 
-    let contribution = match change_index {
-        Some(index) => {
-            let input_weight = psbt
-                .inputs
-                .iter()
-                .map(finalized_input_weight)
-                .collect::<Option<Vec<_>>>()
-                .and_then(|w| w.into_iter().max())
-                .ok_or_else(|| {
-                    tagged(
-                        ERR_PAYJOIN_INVALID_PSBT,
-                        "the Original PSBT is not finalized",
-                    )
-                })?;
+    let contribution = match contribution {
+        Some((sats, index)) if sats > 0 => {
             let change = psbt
                 .unsigned_tx
                 .output
                 .get(index)
                 .map(|o| o.value)
                 .ok_or_else(|| invalid(&"the change output index is out of range"))?;
-            let wanted = original_rate
-                .checked_mul_by_weight(input_weight)
-                .unwrap_or(pjb::Amount::ZERO);
-            Some((wanted.min(change), index))
+            Some((pjb::Amount::from_sat(sats).min(change), index))
         }
-        None => None,
-    }
-    .filter(|(amount, _)| *amount > pjb::Amount::ZERO);
+        _ => None,
+    };
 
     let address = pj.address().clone();
     let amount = Some(pjb::Amount::from_sat(amount_sats));
@@ -1305,26 +1298,33 @@ mod tests {
     }
 
     #[test]
-    fn a_v1_sender_offers_one_input_at_the_originals_rate() {
+    fn the_fee_allowance_is_one_input_at_the_originals_rate() {
+        // 1_000 sats over 562 wu: 1779 sat/kwu (floored); one P2WPKH input
+        // of 272 wu at that rate is 483.9, rounded up.
+        assert_eq!(fee_allowance(1_000, 562, 272, Some(39_000)), 484);
+        // Never more than the change holds; nothing without change.
+        assert_eq!(fee_allowance(1_000, 562, 272, Some(300)), 300);
+        assert_eq!(fee_allowance(1_000, 562, 272, None), 0);
+        assert_eq!(fee_allowance(1_000, 0, 272, Some(39_000)), 0);
+        assert_eq!(fee_allowance(0, 562, 272, Some(39_000)), 0);
+    }
+
+    #[test]
+    fn a_v1_sender_offers_the_given_contribution() {
         let uri = format!("bitcoin:{PAYEE}?amount=0.0006&pj=https://pay.example.org/pj");
         let original = finalized_original();
-        let started =
-            start_sender(&uri, Network::Testnet, &original, 60_000, Some(1), 2.0).unwrap();
+        let started = start_sender(
+            &uri,
+            Network::Testnet,
+            &original,
+            60_000,
+            Some((484, 1)),
+            2.0,
+        )
+        .unwrap();
         assert_eq!(started.protocol.version(), 1);
         assert!(started.output_substitution);
-        // The Original's rate times one finalized P2WPKH input (272 wu).
-        let weight = to_payjoin_psbt(&original)
-            .unwrap()
-            .extract_tx_unchecked_fee_rate()
-            .weight()
-            .to_wu();
-        // The rate in sat/kwu, floored as the crate does, times 272 wu,
-        // rounded up.
-        let rate_kwu = 1_000 * 1_000 / weight;
-        assert_eq!(
-            started.offered_contribution_sats,
-            (rate_kwu * 272).div_ceil(1_000)
-        );
+        assert_eq!(started.offered_contribution_sats, 484);
 
         // The session survives a round trip through its file format.
         let json = serde_json::to_string(&started.protocol).unwrap();
@@ -1344,12 +1344,42 @@ mod tests {
         assert_eq!(prepared.request.timeout, V1_TIMEOUT);
 
         // The amount must be the one paid.
-        let err =
-            start_sender(&uri, Network::Testnet, &original, 61_000, Some(1), 2.0).unwrap_err();
+        let err = start_sender(
+            &uri,
+            Network::Testnet,
+            &original,
+            61_000,
+            Some((484, 1)),
+            2.0,
+        )
+        .unwrap_err();
         assert!(err.starts_with("PAYJOIN_INVALID_PSBT:"), "{err}");
-        // Without change, nothing is offered.
+        // Capped by the output it comes from; none or zero offers nothing.
+        let started = start_sender(
+            &uri,
+            Network::Testnet,
+            &original,
+            60_000,
+            Some((90_000, 1)),
+            2.0,
+        )
+        .unwrap();
+        assert_eq!(started.offered_contribution_sats, 39_000);
         let started = start_sender(&uri, Network::Testnet, &original, 60_000, None, 2.0).unwrap();
         assert_eq!(started.offered_contribution_sats, 0);
+        let started =
+            start_sender(&uri, Network::Testnet, &original, 60_000, Some((0, 1)), 2.0).unwrap();
+        assert_eq!(started.offered_contribution_sats, 0);
+        let err = start_sender(
+            &uri,
+            Network::Testnet,
+            &original,
+            60_000,
+            Some((484, 7)),
+            2.0,
+        )
+        .unwrap_err();
+        assert!(err.starts_with("PAYJOIN_INVALID_PSBT:"), "{err}");
     }
 
     #[test]
@@ -1358,8 +1388,15 @@ mod tests {
         let payee = parse_payment_uri(V2_URI, Network::Testnet).unwrap();
         original.unsigned_tx.output[0].script_pubkey =
             payee_script(&payee.address, Network::Testnet).unwrap();
-        let started =
-            start_sender(V2_URI, Network::Testnet, &original, 60_000, Some(1), 2.0).unwrap();
+        let started = start_sender(
+            V2_URI,
+            Network::Testnet,
+            &original,
+            60_000,
+            Some((484, 1)),
+            2.0,
+        )
+        .unwrap();
         assert_eq!(started.protocol.version(), 2);
         assert!(!started.output_substitution, "pjos=0 is honoured in v2");
         let Protocol::V2(events) = &started.protocol else {
@@ -1386,19 +1423,5 @@ mod tests {
         let there = to_payjoin_psbt(&p).unwrap();
         let back = from_payjoin_psbt(&there).unwrap();
         assert_eq!(back, p);
-    }
-
-    #[test]
-    fn the_weight_of_a_finalized_p2wpkh_input() {
-        let mut input = pjb::psbt::Input::default();
-        assert_eq!(finalized_input_weight(&input), None);
-        input.final_script_witness =
-            Some(pjb::Witness::from_slice(&[vec![0u8; 72], vec![2u8; 33]]));
-        // 41 vbytes of outpoint, sequence and empty scriptSig, then the
-        // witness: count + (1+72) + (1+33) = 108 weight units.
-        assert_eq!(
-            finalized_input_weight(&input).unwrap().to_wu(),
-            41 * 4 + 108
-        );
     }
 }

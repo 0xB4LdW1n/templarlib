@@ -138,7 +138,6 @@ struct SessionFile {
     /// proposal is judged against.
     original_psbt: String,
     output_substitution: bool,
-    offered_contribution_sats: u64,
     /// Which OHTTP relay the next v2 round uses; moves on after a failure.
     relay_cursor: u32,
     protocol: pj::Protocol,
@@ -444,30 +443,37 @@ fn verify_original(
     Ok(fee)
 }
 
-pub fn start(state: &AppState, p: &PayjoinStartParams) -> Result<PayjoinSessionDto, String> {
-    let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
-    let wallet_id = state
-        .active_wallet_id
-        .clone()
-        .ok_or("Bitcoin wallet not open")?;
+/// A payjoin payment this wallet can make: what the URI asks, checked.
+struct Payment {
+    uri: pj::PaymentUri,
+    endpoint: pj::PayjoinEndpoint,
+    amount: u64,
+    payee: bdk::bitcoin::ScriptBuf,
+}
+
+/// Reads `uri` for a payjoin payment of `amount_sats` (none = the URI's):
+/// a `pj` endpoint that has not expired, an amount, and a payee that is not
+/// this wallet.
+fn payment(
+    btc: &WalletManager,
+    uri: &str,
+    amount_sats: Option<i64>,
+    now: u64,
+) -> Result<Payment, String> {
     let network = btc.network();
-    let uri = pj::parse_payment_uri(&p.uri, network)?;
+    let uri = pj::parse_payment_uri(uri, network)?;
     let Some(endpoint) = uri.payjoin.clone() else {
         return Err(tagged(
             ERR_PAYJOIN_INVALID_URI,
             "the URI has no payjoin endpoint: pay it with send_transaction",
         ));
     };
-    let amount = resolve_amount(uri.amount_sats, p.amount_sats)?;
-    let now = now_secs();
+    let amount = resolve_amount(uri.amount_sats, amount_sats)?;
     if endpoint.expires_at.is_some_and(|t| now >= t) {
         return Err(tagged(
             ERR_PAYJOIN_INVALID_URI,
             "the receiver's payjoin endpoint has expired: ask for a new URI",
         ));
-    }
-    if !p.fee_rate.is_finite() || p.fee_rate <= 0.0 {
-        return Err("The fee rate must be a positive number".into());
     }
     let payee = pj::payee_script(&uri.address, network)?;
     if btc.is_mine(&payee) {
@@ -475,6 +481,78 @@ pub fn start(state: &AppState, p: &PayjoinStartParams) -> Result<PayjoinSessionD
             ERR_PAYJOIN_INVALID_URI,
             "the address belongs to this wallet",
         ));
+    }
+    Ok(Payment {
+        uri,
+        endpoint,
+        amount,
+        payee,
+    })
+}
+
+/// The fee contribution offered for the Original `psbt` (signed or not)
+/// with fee `fee_sats`, and the output it comes from: this wallet's first
+/// output that does not pay `payee`. The one rule for `preview_transaction`
+/// and `payjoin_start` ([`pj::fee_allowance`] over the wallet's weight
+/// prediction), so a preview shows what the session will offer.
+fn fee_allowance(
+    btc: &WalletManager,
+    psbt: &PartiallySignedTransaction,
+    payee: &bdk::bitcoin::Script,
+    fee_sats: u64,
+) -> (u64, Option<usize>) {
+    let change_index = psbt
+        .unsigned_tx
+        .output
+        .iter()
+        .position(|o| o.script_pubkey.as_script() != payee && btc.is_mine(&o.script_pubkey));
+    let change = change_index.map(|i| psbt.unsigned_tx.output[i].value);
+    let allowance = match btc.signed_weight_estimate(psbt) {
+        Some((weight, input)) => pj::fee_allowance(fee_sats, weight, input, change),
+        None => 0,
+    };
+    (allowance, change_index)
+}
+
+/// `preview_transaction`'s `payjoin_fee_allowance_sats`: what
+/// `payjoin_start` would offer the receiver for the previewed build, when
+/// `uri` is a payjoin URI this one-recipient payment pays as `payjoin_start`
+/// would; `None` otherwise (never an error: the preview stands either way).
+pub(crate) fn preview_allowance(
+    btc: &WalletManager,
+    psbt: &PartiallySignedTransaction,
+    outputs: &crate::handlers::bitcoin::BtcOutputs,
+    uri: &str,
+) -> Option<i64> {
+    let [(address, amount, false)] = outputs.as_slice() else {
+        return None;
+    };
+    let payment = payment(btc, uri, Some(i64::try_from(*amount).ok()?), now_secs()).ok()?;
+    if pj::payee_script(address, btc.network()).ok()? != payment.payee {
+        return None;
+    }
+    let out: u64 = psbt.unsigned_tx.output.iter().map(|o| o.value).sum();
+    let fee = input_total(psbt).ok()?.checked_sub(out)?;
+    let (allowance, _) = fee_allowance(btc, psbt, &payment.payee, fee);
+    i64::try_from(allowance).ok()
+}
+
+pub fn start(state: &AppState, p: &PayjoinStartParams) -> Result<PayjoinSessionDto, String> {
+    let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
+    let wallet_id = state
+        .active_wallet_id
+        .clone()
+        .ok_or("Bitcoin wallet not open")?;
+    let network = btc.network();
+    let now = now_secs();
+    let Payment {
+        uri,
+        endpoint,
+        amount,
+        payee,
+    } = payment(btc, &p.uri, p.amount_sats, now)?;
+    if !p.fee_rate.is_finite() || p.fee_rate <= 0.0 {
+        return Err("The fee rate must be a positive number".into());
     }
     // Coins another open session holds are left out (or refused when
     // picked): two Originals must never spend the same coin.
@@ -512,12 +590,9 @@ pub fn start(state: &AppState, p: &PayjoinStartParams) -> Result<PayjoinSessionD
         }
     };
     let original_fee = verify_original(btc, &original, &payee, amount, &holds)?;
-    let change_index = original
-        .unsigned_tx
-        .output
-        .iter()
-        .position(|o| o.script_pubkey != payee && btc.is_mine(&o.script_pubkey));
-    let started = pj::start_sender(&p.uri, network, &original, amount, change_index, p.fee_rate)?;
+    let (allowance, change_index) = fee_allowance(btc, &original, &payee, original_fee);
+    let contribution = change_index.map(|index| (allowance, index));
+    let started = pj::start_sender(&p.uri, network, &original, amount, contribution, p.fee_rate)?;
 
     let id = pj::new_session_id();
     let session = PayjoinSessionDto {
@@ -538,6 +613,7 @@ pub fn start(state: &AppState, p: &PayjoinStartParams) -> Result<PayjoinSessionD
         last_error: None,
         reason: None,
         original_exposed: false,
+        fee_allowance_sats: started.offered_contribution_sats as i64,
     };
     let mut file = SessionFile {
         format: FILE_FORMAT,
@@ -546,7 +622,6 @@ pub fn start(state: &AppState, p: &PayjoinStartParams) -> Result<PayjoinSessionD
         session,
         original_psbt: WalletManager::psbt_to_base64(&original),
         output_substitution: started.output_substitution,
-        offered_contribution_sats: started.offered_contribution_sats,
         relay_cursor: pj::random_cursor(),
         protocol: started.protocol,
         received_proposal: None,
@@ -729,7 +804,7 @@ fn judge(
         payee: &payee,
         amount_sats: file.session.amount_sats.max(0) as u64,
         output_substitution: file.output_substitution,
-        offered_contribution_sats: file.offered_contribution_sats,
+        offered_contribution_sats: file.session.fee_allowance_sats.max(0) as u64,
     };
     let frozen = state.frozen_on(CoinChain::Bitcoin);
     let facts = pj::check_proposal(

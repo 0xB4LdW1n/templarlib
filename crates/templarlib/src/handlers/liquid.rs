@@ -385,6 +385,7 @@ pub fn preview_send(
         vsize_est: 0,
         inputs: Vec::new(),
         outputs: out_rows,
+        payjoin_fee_allowance_sats: None,
     })
 }
 

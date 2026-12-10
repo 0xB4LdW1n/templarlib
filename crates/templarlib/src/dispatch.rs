@@ -411,8 +411,14 @@ fn try_dispatch(state: &mut AppState, method: &str, params: &Value) -> Result<Va
             ensure_wallet_open(state, &p.wallet_id)?;
             let specs = resolve_output_specs(p.outputs, &p.address, p.amount_sats)?;
             if p.asset_id == "BTC" {
-                bitcoin::preview_send(state, &btc_outputs(&specs), p.fee_rate, p.utxos)
-                    .map(|v| serde_json::to_value(v).unwrap())
+                bitcoin::preview_send(
+                    state,
+                    &btc_outputs(&specs),
+                    p.fee_rate,
+                    p.utxos,
+                    p.payjoin_uri.as_deref(),
+                )
+                .map(|v| serde_json::to_value(v).unwrap())
             } else {
                 liquid::preview_send(state, &specs, &p.asset_id)
                     .map(|v| serde_json::to_value(v).unwrap())

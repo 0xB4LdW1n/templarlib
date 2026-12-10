@@ -30,6 +30,13 @@ with 0, any release may change the method contract.
   listed on payjoin.org (`Endpoints::payjoin_ohttp_relays`).
 - `list_activity` rows gain `payjoin: bool`, true for the final
   transaction of a completed payjoin session.
+- `preview_transaction` takes an optional `payjoin_uri` and then answers
+  `payjoin_fee_allowance_sats`: the fee contribution `payjoin_start` would
+  offer the receiver for that build, so it can be shown before any
+  signature (null when the URI does not fit; never a reason to fail). The
+  session object carries the offered figure as `fee_allowance_sats`. Both
+  come from one function over the wallet's signed-weight prediction
+  (`WalletManager::signed_weight_estimate`, `bitcoin::payjoin::fee_allowance`).
 - Reserved coins: the inputs of an open payjoin session's Original are
   left out of every Bitcoin builder's automatic selection (sends,
   previews, unsigned and hardware PSBTs, consolidation, fee bumps, CPFP,

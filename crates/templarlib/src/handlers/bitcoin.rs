@@ -960,11 +960,15 @@ pub(crate) fn io_to_dto(io: templar_core::TxPreviewIo) -> TxIoDto {
     }
 }
 
+/// `payjoin_uri`: also tell what a payjoin to it would let the receiver
+/// take (`payjoin_fee_allowance_sats`); ignored without the `payjoin`
+/// feature, and never a reason to fail.
 pub fn preview_send(
     state: &AppState,
     outputs: &BtcOutputs,
     fee_rate: f32,
     utxos: Option<Vec<String>>,
+    payjoin_uri: Option<&str>,
 ) -> Result<TxPreviewDto, String> {
     let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
     let holds = BtcHolds::of(state);
@@ -999,6 +1003,11 @@ pub fn preview_send(
         .map(|o| o.amount_sats)
         .sum();
     let total = send_total + fee_sats;
+    #[cfg(feature = "payjoin")]
+    let payjoin_fee_allowance_sats = payjoin_uri
+        .and_then(|uri| crate::handlers::payjoin::preview_allowance(btc, &psbt, outputs, uri));
+    #[cfg(not(feature = "payjoin"))]
+    let payjoin_fee_allowance_sats = payjoin_uri.and(None);
 
     Ok(TxPreviewDto {
         chain: "bitcoin".to_string(),
@@ -1014,6 +1023,7 @@ pub fn preview_send(
         vsize_est,
         inputs: inputs.into_iter().map(io_to_dto).collect(),
         outputs: outs.into_iter().map(io_to_dto).collect(),
+        payjoin_fee_allowance_sats,
     })
 }
 
