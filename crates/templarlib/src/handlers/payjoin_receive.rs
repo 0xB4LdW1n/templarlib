@@ -48,8 +48,8 @@ use templar_core::bitcoin::payjoin_receive::{
 use templar_core::{WalletManager, WalletProfile};
 
 use super::payjoin::{
-    already_broadcast, now_secs, record_payjoin, send_tx, tagged, transport, unsigned, wallet_dir,
-    InflightGuard, Reservations, Transport,
+    already_broadcast, now_secs, record_payjoin, send_tx, spent_by_another, tagged, transport,
+    unsigned, wallet_dir, InflightGuard, Reservations, Transport,
 };
 use crate::handlers::bitcoin::{io_to_dto, DUST_THRESHOLD};
 use crate::handlers::holds::BtcHolds;
@@ -534,12 +534,20 @@ fn settle(path: &Path, file: &mut ReceiveFile, state: &str, txid: String) -> Res
 
 /// Brings a session that holds an Original in line with the history: the
 /// payjoin there → `completed`, the Original → `paid_original`, a coin
-/// spent by another transaction → `failed`.
+/// spent by another transaction → `failed`. A `failed` session is not
+/// settled: the payjoin found later completes it, and clears a
+/// `spent_elsewhere` it contradicts (a refused broadcast's guess).
 fn reconcile(btc: &WalletManager, path: &Path, file: &mut ReceiveFile) -> Result<OnChain, String> {
     if is_settled(&file.session.state) {
         return Ok(OnChain::Unseen);
     }
     let found = on_chain(btc, file);
+    if matches!(found, OnChain::Payjoin(_))
+        && file.session.reason_code.as_deref() == Some(REASON_SPENT_ELSEWHERE)
+    {
+        file.session.reason_code = None;
+        file.session.reason = None;
+    }
     match &found {
         OnChain::Unseen => {}
         OnChain::Original(txid) => {
@@ -1098,7 +1106,9 @@ pub fn finish(state: &AppState, p: &PayjoinIdParams) -> Result<PayjoinReceiveSes
 
 /// Broadcasts the sender's Original: it pays this wallet without the
 /// payjoin. Allowed while the session holds an Original that no other
-/// transaction made invalid.
+/// transaction made invalid. A node refusing it because another
+/// transaction spends its coins ends the session `failed`
+/// (`spent_elsewhere`), its coin released; the node's answer is returned.
 pub fn fallback(state: &AppState, p: &PayjoinIdParams) -> Result<Value, String> {
     let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
     let path = session_path(state, &p.wallet_id, &p.id)?;
@@ -1139,6 +1149,22 @@ pub fn fallback(state: &AppState, p: &PayjoinIdParams) -> Result<Value, String> 
     match send_tx(state, btc, original) {
         Ok(()) => {}
         Err(e) if already_broadcast(&e) => {}
+        // The sender spent its coins in another transaction (it cancelled,
+        // or paid twice): that one is not this wallet's, so the history
+        // never shows it, and the session ends here. Signed, the proposal
+        // may be that transaction: the history then completes the session.
+        Err(e) if spent_by_another(&e) => {
+            let why = if file.log.is_finalized() {
+                "the node refused the sender's Original: another transaction spends its coins. \
+                 The sender withdrew the payment, or broadcast the payjoin, which the synced \
+                 history then records"
+            } else {
+                "the node refused the sender's Original: the sender spent its coins in another \
+                 transaction, so the payment was withdrawn"
+            };
+            close(&path, &mut file, FAILED, REASON_SPENT_ELSEWHERE, why)?;
+            return Err(e);
+        }
         Err(e) => {
             file.session.last_error = Some(e.clone());
             save(&path, &mut file)?;

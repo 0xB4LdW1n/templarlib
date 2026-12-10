@@ -9864,6 +9864,121 @@ mod payjoin_send {
             assert_eq!(sent.lock().unwrap().len(), 1);
         }
 
+        /// The node's answers when the sender spent the Original's coins in
+        /// another transaction (a cancellation, a second payment), as the
+        /// servers word them.
+        const SPENT_ELSEWHERE: [&str; 4] = [
+            r#"Broadcast failed: Electrum client error: Electrum server error: {"code":2,"message":"sendrawtransaction RPC error -26: insufficient fee, rejecting replacement 1a2a72e0054be904db7253bfa4c97d739ab8bf90bd61e4035f11367e7116ab6e, less fees than conflicting txs; 0.00000282 < 0.00000392"}"#,
+            r#"Broadcast failed: Electrum client error: Electrum server error: {"code":2,"message":"sendrawtransaction RPC error -25: bad-txns-inputs-missingorspent"}"#,
+            r#"sendrawtransaction RPC error: {"code":-26,"message":"txn-mempool-conflict"}"#,
+            "the transaction was rejected by network rules.\n\nMissing inputs\n[0200…]",
+        ];
+
+        fn refuse_broadcasts(env: &mut TestEnv, answer: &'static str) {
+            env.state.payjoin_broadcast = Some(Arc::new(move |_: &bdk::bitcoin::Transaction| {
+                Err(answer.to_string())
+            }));
+        }
+
+        fn held(env: &mut TestEnv, id: &str) -> usize {
+            let utxos = env.ok("list_utxos", json!({ "wallet_id": id, "chain": "BTC" }));
+            utxos
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|u| u["reserved"] == json!(true))
+                .count()
+        }
+
+        fn only_session(env: &mut TestEnv, id: &str) -> Value {
+            let listed = env.ok("payjoin_receive_list", json!({ "wallet_id": id }));
+            assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+            listed[0].clone()
+        }
+
+        #[test]
+        fn an_original_whose_coins_the_sender_spent_ends_the_session() {
+            for answer in SPENT_ELSEWHERE {
+                for signed in [false, true] {
+                    let (mut env, id, dir, _sent) = receiver(&[80_000]);
+                    let (r, _payer, _original) = ready(&mut env, &id, &dir);
+                    let ids = ids(&id, &r);
+                    if signed {
+                        let s = env.ok("payjoin_receive_finish", ids.clone());
+                        assert_eq!(s["state"], json!("proposal_sent"), "{s}");
+                    }
+                    assert_eq!(held(&mut env, &id), 1);
+                    refuse_broadcasts(&mut env, answer);
+                    // The host still gets the node's words.
+                    let err = env.err("payjoin_receive_fallback", ids.clone());
+                    assert_eq!(err, answer);
+                    let f = only_session(&mut env, &id);
+                    assert_eq!(f["state"], json!("failed"), "{answer}: {f}");
+                    assert_eq!(f["reason_code"], json!("spent_elsewhere"), "{f}");
+                    assert!(f["last_error"].is_null(), "{f}");
+                    let reason = f["reason"].as_str().unwrap();
+                    assert!(reason.contains("withdr"), "{reason}");
+                    // Signed, the payjoin may be the other transaction.
+                    assert_eq!(reason.contains("payjoin"), signed, "{reason}");
+                    assert!(f["txid"].is_null(), "{f}");
+                    // The coin is free, the session can go.
+                    assert_eq!(held(&mut env, &id), 0);
+                    assert!(env.ok("payjoin_receive_forget", ids).is_null());
+                }
+            }
+        }
+
+        #[test]
+        fn a_broadcast_that_did_not_get_through_leaves_the_session_open() {
+            for answer in [
+                "electrum: connection timed out",
+                "sendrawtransaction RPC error -26: min relay fee not met, 100 < 141",
+            ] {
+                let (mut env, id, dir, _sent) = receiver(&[80_000]);
+                let (r, _payer, _original) = ready(&mut env, &id, &dir);
+                let ids = ids(&id, &r);
+                refuse_broadcasts(&mut env, answer);
+                let err = env.err("payjoin_receive_fallback", ids.clone());
+                assert_eq!(err, answer);
+                let s = only_session(&mut env, &id);
+                assert_eq!(s["state"], json!("request_ready"), "{s}");
+                assert_eq!(s["last_error"], json!(answer), "{s}");
+                assert!(s["reason_code"].is_null(), "{s}");
+                assert_eq!(held(&mut env, &id), 1);
+                let err = env.err("payjoin_receive_forget", ids);
+                assert!(err.starts_with("PAYJOIN_STATE: "), "{err}");
+            }
+        }
+
+        /// The conflict was the payjoin itself (the sender broadcast it and
+        /// this wallet had not synced): the history completes the session.
+        #[test]
+        fn the_payjoin_found_after_a_refusal_completes_the_session() {
+            let (mut env, id, dir, _sent) = receiver(&[80_000]);
+            let s = start(&mut env, &id, None);
+            let payer = Payer::new(&[200_000]);
+            let original = payer.original(s["address"].as_str().unwrap(), 50_000);
+            let (polling, events) = Payer::send(&dir, s["uri"].as_str().unwrap(), &original);
+            let ids = ids(&id, &s);
+            env.ok("payjoin_receive_step", ids.clone());
+            let sent = env.ok("payjoin_receive_finish", ids.clone());
+            assert_eq!(sent["state"], json!("proposal_sent"), "{sent}");
+            let payjoin = payer.sign(&Payer::proposal(&dir, &polling, &events));
+
+            refuse_broadcasts(&mut env, SPENT_ELSEWHERE[0]);
+            env.err("payjoin_receive_fallback", ids.clone());
+            let f = only_session(&mut env, &id);
+            assert_eq!(f["state"], json!("failed"), "{f}");
+            assert_eq!(f["reason_code"], json!("spent_elsewhere"), "{f}");
+
+            record(&env, &payjoin);
+            let c = env.ok("payjoin_receive_step", ids.clone());
+            assert_eq!(c["state"], json!("completed"), "{c}");
+            assert_eq!(c["txid"], json!(payjoin.txid().to_string()));
+            assert!(c["reason_code"].is_null() && c["reason"].is_null(), "{c}");
+            assert!(env.ok("payjoin_receive_forget", ids).is_null());
+        }
+
         #[test]
         fn a_session_survives_a_restart_between_step_and_finish() {
             let (mut env, id, dir, _sent) = receiver(&[80_000]);

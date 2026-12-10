@@ -1313,6 +1313,33 @@ pub(crate) fn already_broadcast(error: &str) -> bool {
     .any(|s| e.contains(s))
 }
 
+/// A node's refusal saying that another transaction already spends an
+/// input: one in a block (the inputs are gone) or one in its mempool that
+/// this broadcast cannot replace. Bitcoin Core's reject reasons, which
+/// Electrum servers (electrs, Fulcrum, ElectrumX) pass on inside their own
+/// wrapping; check [`already_broadcast`] first (the same transaction known
+/// is not a conflict).
+pub(crate) fn spent_by_another(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    [
+        // In a block, or unknown: TX_MISSING_INPUTS ("missing-inputs"
+        // before Core 0.20; the RPC's own words when no reason is given).
+        "bad-txns-inputs-missingorspent",
+        "missing-inputs",
+        "missing inputs",
+        "inputs missing or spent",
+        // In the mempool: a BIP 125 refusal ("insufficient fee, rejecting
+        // replacement <txid>, less fees than conflicting txs; …", rules 3,
+        // 4 and 6), a conflict that cannot be replaced, rule 5.
+        "insufficient fee",
+        "rejecting replacement",
+        "txn-mempool-conflict",
+        "too many potential replacements",
+    ]
+    .iter()
+    .any(|s| e.contains(s))
+}
+
 /// Broadcasts `tx`; on failure records the error in the session.
 fn broadcast(
     state: &AppState,
@@ -1824,6 +1851,45 @@ mod tests {
     use bdk::bitcoin::{OutPoint, Transaction, TxIn};
 
     use super::*;
+
+    /// The refusals that mean another transaction holds the coins, as the
+    /// servers word them, and answers that do not.
+    #[test]
+    fn a_refusal_for_coins_spent_elsewhere_is_told_apart() {
+        let spent = [
+            // As a scratch lab's electrs answered `payjoin_receive_fallback`
+            // (2026-12-10): the sender's cancellation in the mempool, then
+            // in a block.
+            r#"Broadcast failed: Electrum client error: Electrum server error: {"code":2,"message":"sendrawtransaction RPC error -26: insufficient fee, rejecting replacement 1a2a72e0054be904db7253bfa4c97d739ab8bf90bd61e4035f11367e7116ab6e, less fees than conflicting txs; 0.00000282 < 0.00000392"}"#,
+            r#"Broadcast failed: Electrum client error: Electrum server error: {"code":2,"message":"sendrawtransaction RPC error -25: bad-txns-inputs-missingorspent"}"#,
+            // Core's other replacement refusal (rule 6).
+            "sendrawtransaction RPC error -26: insufficient fee, rejecting replacement 5b3e…; \
+             new feerate 0.00002000 BTC/kvB <= old feerate 0.00003520 BTC/kvB",
+            // Blockstream electrs and Esplora: Core's JSON error.
+            r#"sendrawtransaction RPC error: {"code":-26,"message":"txn-mempool-conflict"}"#,
+            r#"sendrawtransaction RPC error: {"code":-25,"message":"bad-txns-inputs-missingorspent"}"#,
+            // ElectrumX / Fulcrum: the node's message inside their own.
+            "the transaction was rejected by network rules.\n\nmissing-inputs\n[0200…]",
+            "Missing inputs",
+            "Inputs missing or spent",
+            "too many potential replacements",
+        ];
+        for e in spent {
+            assert!(spent_by_another(e), "{e}");
+            assert!(!already_broadcast(e), "{e}");
+        }
+        for e in [
+            "electrum: connection timed out",
+            "Electrum client error: IOError(Os { code: 61, kind: ConnectionRefused })",
+            "sendrawtransaction RPC error -26: min relay fee not met, 100 < 141",
+            "sendrawtransaction RPC error -26: mempool min fee not met",
+            "sendrawtransaction RPC error -26: non-mandatory-script-verify-flag",
+            "Transaction already in block chain",
+            "txn-already-known",
+        ] {
+            assert!(!spent_by_another(e), "{e}");
+        }
+    }
 
     const PARENT: &str = "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b";
 

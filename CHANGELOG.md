@@ -109,6 +109,17 @@ with 0, any release may change the method contract.
   remembered per wallet against replays. Other wallet kinds are refused
   with the new tag `PAYJOIN_UNSUPPORTED_WALLET`; a directory whose keys
   no relay could fetch, with `PAYJOIN_UNREACHABLE`.
+- `payjoin_receive_fallback`: a node refusing the sender's Original
+  because another transaction spends its coins (in a block:
+  `bad-txns-inputs-missingorspent`, `missing-inputs`; in its mempool:
+  `insufficient fee` / `rejecting replacement`, `txn-mempool-conflict`,
+  `too many potential replacements`) ends the session `failed`
+  (`spent_elsewhere`), releases its coin and lets it be forgotten; the
+  call still answers the node's error. Before, a sender that cancelled
+  its payment (`payjoin_cancel`) or paid twice left the session open with
+  its coin held until the link expired, since that transaction does not
+  pay this wallet and never shows in its history. The payjoin found in
+  the history later still completes the session (and clears the code).
 - The receive directory: `TEMPLAR_PAYJOIN_DIRECTORY`, else
   `https://payjo.in` (`Endpoints::payjoin_directory`); its OHTTP keys are
   fetched through a relay (`CONNECT`), never directly. `payjoin_relays`

@@ -1578,7 +1578,7 @@ that one input only.
 | `directory_error` | The directory answered an error the session cannot recover from | `failed` |
 | `original_seen` | The Original is in the wallet's history: it paid without the payjoin | `paid_original` |
 | `user` | `payjoin_receive_fallback` broadcast the Original | `paid_original` |
-| `spent_elsewhere` | Another transaction spent a coin of the Original (neither can confirm) or this wallet's added coin (the Original still can) | `failed` |
+| `spent_elsewhere` | Another transaction spent a coin of the Original (neither can confirm) or this wallet's added coin (the Original still can); or the node refused the Original in `payjoin_receive_fallback` because another transaction spends its coins (the sender cancelled or paid twice: a transaction the wallet's history never shows, since it does not pay this wallet). The payjoin found in the history later still makes it `completed`, without a code | `failed` |
 
 | State | Meaning | `payjoin_receive_step` | `payjoin_receive_finish` | `payjoin_receive_fallback` | `payjoin_receive_forget` |
 |---|---|---|---|---|---|
@@ -1688,6 +1688,18 @@ holds an Original that passed the checks and no other transaction spent
 the sender's coins. Retry-safe; on `paid_original` it answers the same
 `txid` again.
 
+When the node refuses the Original because another transaction already
+spends its coins (Bitcoin Core's `bad-txns-inputs-missingorspent` or
+`missing-inputs` for one in a block; `insufficient fee` / `rejecting
+replacement`, `txn-mempool-conflict` or `too many potential
+replacements` for one in its mempool), the session ends `failed` with
+`reason_code: "spent_elsewhere"`, its coin is released and it can be
+forgotten; the call still answers the node's error. That transaction is
+the sender's (a cancellation, a second payment), or, once this wallet has
+signed its proposal, possibly the payjoin itself: the synced history then
+makes the session `completed`. Any other broadcast error keeps the state
+and sets `last_error`.
+
 | Param | Type | Req. |
 |---|---|---|
 | `wallet_id` | string | yes |
@@ -1695,7 +1707,8 @@ the sender's coins. Retry-safe; on `paid_original` it answers the same
 
 Returns: `{txid}`. Errors: `PAYJOIN_STATE` (`completed`; no Original
 that can be broadcast; a coin of the sender's spent elsewhere),
-`PAYJOIN_BUSY`, broadcast errors (state kept, `last_error` set).
+`PAYJOIN_BUSY`, broadcast errors (state kept, `last_error` set; a refusal
+for coins spent elsewhere ends the session as above).
 
 ### `payjoin_receive_list`
 
