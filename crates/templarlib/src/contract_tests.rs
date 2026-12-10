@@ -6569,7 +6569,7 @@ fn hardware_routes_answer_unsupported_without_the_feature() {
 // ── Payjoin send (BIP 78 / BIP 77) ───────────────────────────────────────────
 
 /// The payjoin methods, gated together on the `payjoin` feature.
-const PAYJOIN_METHODS: [&str; 8] = [
+const PAYJOIN_METHODS: [&str; 14] = [
     "parse_bitcoin_uri",
     "payjoin_start",
     "payjoin_step",
@@ -6578,6 +6578,12 @@ const PAYJOIN_METHODS: [&str; 8] = [
     "payjoin_list",
     "payjoin_forget",
     "payjoin_relays",
+    "payjoin_receive_start",
+    "payjoin_receive_step",
+    "payjoin_receive_finish",
+    "payjoin_receive_fallback",
+    "payjoin_receive_list",
+    "payjoin_receive_forget",
 ];
 
 #[cfg(not(feature = "payjoin"))]
@@ -6654,9 +6660,14 @@ mod payjoin_send {
     }
 
     fn fund(env: &TestEnv, amounts: &[u64]) -> bdk::bitcoin::Txid {
+        fund_wallet(env.state.bitcoin.as_ref().expect("wallet open"), amounts)
+    }
+
+    /// Pays `amounts` to `btc`: one confirmed transaction written straight
+    /// into its database.
+    fn fund_wallet(btc: &WalletManager, amounts: &[u64]) -> bdk::bitcoin::Txid {
         use bdk::bitcoin::absolute::LockTime;
         use bdk::bitcoin::{OutPoint, Transaction, TxIn, TxOut};
-        let btc = env.state.bitcoin.as_ref().expect("wallet open");
         let output: Vec<TxOut> = amounts
             .iter()
             .map(|&value| TxOut {
@@ -6953,8 +6964,16 @@ mod payjoin_send {
     fn payjoin_relays_shows_origins_and_their_source_without_a_wallet() {
         let mut env = TestEnv::new();
         let r = env.ok("payjoin_relays", json!({}));
-        assert_keys("payjoin_relays", &r, &["relays", "source"]);
-        assert_eq!(r.as_object().unwrap().len(), 2, "{r}");
+        assert_keys(
+            "payjoin_relays",
+            &r,
+            &["relays", "source", "directory", "directory_source"],
+        );
+        assert_eq!(r.as_object().unwrap().len(), 4, "{r}");
+        if std::env::var_os(templar_core::endpoints::ENV_PAYJOIN_DIRECTORY).is_none() {
+            assert_eq!(r["directory"], json!("https://payjo.in"));
+            assert_eq!(r["directory_source"], json!("default"));
+        }
         let relays: Vec<String> = serde_json::from_value(r["relays"].clone()).unwrap();
         assert!(!relays.is_empty(), "{r}");
         for relay in &relays {
@@ -8732,5 +8751,844 @@ mod payjoin_send {
         assert!(dir.exists());
         env.ok("delete_wallet", json!({ "wallet_id": id }));
         assert!(!dir.exists());
+    }
+
+    // ── Payjoin receive (BIP 77) ─────────────────────────────────────────
+
+    mod receive {
+        use payjoin::send::v2::{PollingForProposal, Sender};
+
+        use super::*;
+
+        /// The keys of a receive session object (docs/API.md).
+        const RECEIVE_KEYS: [&str; 18] = [
+            "id",
+            "state",
+            "address",
+            "amount_sats",
+            "label",
+            "uri",
+            "created_at",
+            "expires_at",
+            "endpoint",
+            "can_contribute",
+            "original_txid",
+            "received_sats",
+            "original",
+            "proposal",
+            "txid",
+            "last_error",
+            "reason",
+            "reason_code",
+        ];
+
+        const PROPOSAL_KEYS: [&str; 6] = [
+            "inputs",
+            "outputs",
+            "fee_sats",
+            "contributed",
+            "receive_sats",
+            "fee_contribution_sats",
+        ];
+
+        const RELAY: &str = "https://relay.example";
+
+        type SendEvents = InMemoryPersister<payjoin::send::v2::SessionEvent>;
+
+        /// The transport as OHTTP relays in front of `dir`: the GET of its
+        /// keys (tunnelled through a relay) and the OHTTP rounds. Keeps the
+        /// URLs asked and the relay each GET went through.
+        fn serve(env: &mut TestEnv, dir: Arc<Directory>) -> Arc<Mutex<Vec<String>>> {
+            let urls = Arc::new(Mutex::new(Vec::new()));
+            let seen = urls.clone();
+            env.state.payjoin_transport = Some(Arc::new(move |req: &HttpRequest| {
+                seen.lock().unwrap().push(req.url.clone());
+                if req.method == "GET" {
+                    let relay = req.proxy.clone().expect("the keys go through a relay");
+                    seen.lock().unwrap().push(format!("via {relay}"));
+                    assert_eq!(req.url, "https://payjo.in/.well-known/ohttp-gateway");
+                    assert_eq!(req.content_type, "application/ohttp-keys");
+                    return Ok(HttpAnswer {
+                        status: 200,
+                        body: dir.keys.encode().unwrap(),
+                    });
+                }
+                assert_eq!(req.method, "POST");
+                assert!(req.proxy.is_none());
+                assert_eq!(req.content_type, "message/ohttp-req");
+                Ok(HttpAnswer {
+                    status: 200,
+                    body: dir.handle(&req.body),
+                })
+            }));
+            urls
+        }
+
+        /// The receiving wallet, open, holding `amounts` (confirmed), with
+        /// the in-process directory in front and broadcasts captured.
+        fn receiver(
+            amounts: &[u64],
+        ) -> (
+            TestEnv,
+            String,
+            Arc<Directory>,
+            Arc<Mutex<Vec<bdk::bitcoin::Transaction>>>,
+        ) {
+            let (mut env, id) = funded_env(&[]);
+            if !amounts.is_empty() {
+                fund(&env, amounts);
+            }
+            let dir = Directory::new();
+            serve(&mut env, dir.clone());
+            let sent = capture_broadcasts(&mut env);
+            (env, id, dir, sent)
+        }
+
+        fn start(env: &mut TestEnv, id: &str, amount: Option<u64>) -> Value {
+            let s = env.ok(
+                "payjoin_receive_start",
+                json!({ "wallet_id": id, "amount_sats": amount, "label": "Café 1/2" }),
+            );
+            assert_keys("payjoin_receive_start", &s, &RECEIVE_KEYS);
+            assert_eq!(s.as_object().unwrap().len(), RECEIVE_KEYS.len(), "{s}");
+            s
+        }
+
+        fn ids(id: &str, s: &Value) -> Value {
+            json!({ "wallet_id": id, "id": s["id"] })
+        }
+
+        fn file_of(env: &TestEnv, wallet_id: &str, s: &Value) -> PathBuf {
+            env.dir
+                .join("payjoin")
+                .join(wallet_id)
+                .join("receive")
+                .join(format!("{}.json", s["id"].as_str().unwrap()))
+        }
+
+        fn set_expiry(env: &TestEnv, wallet_id: &str, s: &Value, at: i64) {
+            let path = file_of(env, wallet_id, s);
+            let mut file: Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            file["session"]["expires_at"] = json!(at);
+            std::fs::write(&path, file.to_string()).unwrap();
+        }
+
+        fn outpoints(utxos: &Value) -> Vec<String> {
+            utxos
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|u| u["outpoint"].as_str().unwrap().to_string())
+                .collect()
+        }
+
+        /// The sender: another wallet, and the crate's BIP 77 sender.
+        struct Payer {
+            wallet: WalletManager,
+            _dir: tempfile::TempDir,
+        }
+
+        impl Payer {
+            fn new(amounts: &[u64]) -> Self {
+                let dir = tempfile::tempdir().unwrap();
+                let wallet = WalletManager::new_on(
+                    &BitcoinBackend::testnet_default(),
+                    dir.path(),
+                    PAYEE_MNEMONIC,
+                )
+                .unwrap();
+                fund_wallet(&wallet, amounts);
+                Self { wallet, _dir: dir }
+            }
+
+            /// An Original of `wallet` paying `amount` to `address`, signed.
+            fn original_from(wallet: &WalletManager, address: &str, amount: u64) -> BdkPsbt {
+                let script = bdk::bitcoin::Address::from_str(address)
+                    .unwrap()
+                    .assume_checked()
+                    .script_pubkey();
+                let mut b = wallet.wallet.build_tx();
+                b.add_recipient(script, amount)
+                    .fee_rate(bdk::FeeRate::from_sat_per_vb(2.0));
+                let (mut psbt, _) = b.finish().unwrap();
+                assert!(wallet
+                    .wallet
+                    .sign(&mut psbt, SignOptions::default())
+                    .unwrap());
+                psbt
+            }
+
+            fn original(&self, address: &str, amount: u64) -> BdkPsbt {
+                Self::original_from(&self.wallet, address, amount)
+            }
+
+            /// Posts `original` to the link's mailbox.
+            fn send(
+                dir: &Directory,
+                uri: &str,
+                original: &BdkPsbt,
+            ) -> (Sender<PollingForProposal>, SendEvents) {
+                let pj = payjoin::Uri::from_str(uri)
+                    .unwrap()
+                    .assume_checked()
+                    .check_pj_supported()
+                    .unwrap();
+                let psbt = pjb::Psbt::from_str(&original.to_string()).unwrap();
+                let events = SendEvents::default();
+                let payjoin::PjParam::V2(param) = pj.extras().pj_param() else {
+                    panic!("a BIP 77 link")
+                };
+                let sender = payjoin::send::v2::SenderBuilder::from_parts(
+                    psbt,
+                    param,
+                    pj.address(),
+                    pj.amount(),
+                )
+                .build_recommended(pjb::FeeRate::BROADCAST_MIN)
+                .unwrap()
+                .save(&events)
+                .unwrap();
+                let (req, ctx) = sender.create_v2_post_request(RELAY).unwrap();
+                let polling = sender
+                    .process_response(&dir.handle(&req.body), ctx)
+                    .save(&events)
+                    .unwrap();
+                (polling, events)
+            }
+
+            /// The receiver's proposal through the crate sender's checks.
+            fn proposal(
+                dir: &Directory,
+                polling: &Sender<PollingForProposal>,
+                events: &SendEvents,
+            ) -> pjb::Psbt {
+                use payjoin::persist::OptionalTransitionOutcome;
+                let (req, ctx) = polling.create_poll_request(RELAY).unwrap();
+                match polling
+                    .clone()
+                    .process_response(&dir.handle(&req.body), ctx)
+                    .save(events)
+                    .unwrap()
+                {
+                    OptionalTransitionOutcome::Progress(psbt) => psbt,
+                    OptionalTransitionOutcome::Stasis(_) => panic!("no proposal yet"),
+                }
+            }
+
+            /// The payjoin: the proposal with the sender's inputs signed.
+            fn sign(&self, proposal: &pjb::Psbt) -> bdk::bitcoin::Transaction {
+                let mut psbt = BdkPsbt::from_str(&proposal.to_string()).unwrap();
+                let options = SignOptions {
+                    trust_witness_utxo: true,
+                    ..Default::default()
+                };
+                assert!(self.wallet.wallet.sign(&mut psbt, options).unwrap());
+                psbt.extract_tx()
+            }
+        }
+
+        #[test]
+        fn a_received_payjoin_adds_one_coin_and_is_marked_in_the_history() {
+            let (mut env, id, dir, _sent) = receiver(&[80_000]);
+            let coin = outpoints(&env.ok("list_utxos", json!({ "wallet_id": id, "chain": "BTC" })))
+                [0]
+            .clone();
+            let s = start(&mut env, &id, Some(60_000));
+            assert_eq!(s["state"], json!("waiting"));
+            assert_eq!(s["can_contribute"], json!(true));
+            assert_eq!(s["endpoint"], json!("https://payjo.in"));
+            assert_eq!(s["amount_sats"], json!(60_000));
+            assert_eq!(s["label"], json!("Café 1/2"));
+            assert!(s["original"].is_null() && s["proposal"].is_null(), "{s}");
+            let parsed = env.ok("parse_bitcoin_uri", json!({ "uri": s["uri"] }));
+            assert_eq!(parsed["address"], s["address"]);
+            assert_eq!(parsed["amount_sats"], json!(60_000));
+            assert_eq!(parsed["label"], json!("Café 1/2"));
+            assert_eq!(parsed["payjoin"]["version"], json!(2));
+            assert_eq!(parsed["payjoin"]["output_substitution"], json!(false));
+            assert_eq!(parsed["payjoin"]["expires_at"], s["expires_at"]);
+            let ids = ids(&id, &s);
+
+            // Nothing in the mailbox yet.
+            let w = env.ok("payjoin_receive_step", ids.clone());
+            assert_eq!(w["state"], json!("waiting"), "{w}");
+            assert!(w["last_error"].is_null(), "{w}");
+
+            let payer = Payer::new(&[200_000]);
+            let original = payer.original(s["address"].as_str().unwrap(), 60_000);
+            let original_tx = original.clone().extract_tx();
+            let (polling, events) = Payer::send(&dir, s["uri"].as_str().unwrap(), &original);
+
+            let r = env.ok("payjoin_receive_step", ids.clone());
+            assert_eq!(r["state"], json!("request_ready"), "{r}");
+            assert_eq!(r["original_txid"], json!(original_tx.txid().to_string()));
+            assert_eq!(r["received_sats"], json!(60_000));
+            assert_eq!(r["can_contribute"], json!(true));
+            assert_keys(
+                "original",
+                &r["original"],
+                &["inputs", "outputs", "fee_sats"],
+            );
+            let original_fee = r["original"]["fee_sats"].as_i64().unwrap();
+            assert!(original_fee > 0, "{r}");
+            let p = &r["proposal"];
+            assert_keys("proposal", p, &PROPOSAL_KEYS);
+            assert_eq!(p["contributed"]["outpoint"], json!(coin));
+            assert_eq!(p["contributed"]["amount_sats"], json!(80_000));
+            let receive = p["receive_sats"].as_i64().unwrap();
+            let share = p["fee_contribution_sats"].as_i64().unwrap();
+            assert_eq!(receive + share, 60_000, "{p}");
+            // At most the coin's weight (272 wu) at the Original's rate.
+            let weight = original_tx.weight().to_wu() as i64;
+            let cap = (original_fee * 1000 / weight * 272 + 999) / 1000;
+            assert!((0..=cap).contains(&share), "share {share} cap {cap}");
+            // The added input's fee: this wallet's share, the rest from
+            // the sender's change (its fee contribution), at most the cap
+            // together.
+            let added = p["fee_sats"].as_i64().unwrap() - original_fee;
+            assert!((share..=cap).contains(&added), "added {added}: {p}");
+            let inputs = p["inputs"].as_array().unwrap();
+            assert_eq!(inputs.len(), original_tx.input.len() + 1);
+            assert_eq!(
+                inputs
+                    .iter()
+                    .filter(|i| i["is_mine"] == json!(true))
+                    .count(),
+                1
+            );
+            // The coin is held from now on, not frozen.
+            let utxos = env.ok("list_utxos", json!({ "wallet_id": id, "chain": "BTC" }));
+            let row = utxo(&utxos, &coin);
+            assert_eq!(row["reserved"], json!(true), "{row}");
+            assert_eq!(row["state"], json!("available"), "{row}");
+            let err = env.err("payjoin_receive_forget", ids.clone());
+            assert!(err.starts_with("PAYJOIN_STATE: "), "{err}");
+
+            let sent = env.ok("payjoin_receive_finish", ids.clone());
+            assert_eq!(sent["state"], json!("proposal_sent"), "{sent}");
+            // Again: nothing more to do.
+            let again = env.ok("payjoin_receive_finish", ids.clone());
+            assert_eq!(again["state"], json!("proposal_sent"));
+
+            // The sender's crate accepts the proposal; it signs and sends.
+            let proposal = Payer::proposal(&dir, &polling, &events);
+            let payjoin = payer.sign(&proposal);
+            assert!(payjoin
+                .input
+                .iter()
+                .any(|i| i.previous_output.to_string() == coin));
+            assert!(payjoin.input.iter().all(|i| !i.witness.is_empty()));
+            record(&env, &payjoin);
+
+            let done = env.ok("payjoin_receive_step", ids.clone());
+            assert_eq!(done["state"], json!("completed"), "{done}");
+            assert_eq!(done["txid"], json!(payjoin.txid().to_string()));
+            assert!(done["reason_code"].is_null(), "{done}");
+            let utxos = env.ok("list_utxos", json!({ "wallet_id": id, "chain": "BTC" }));
+            assert!(utxos
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|u| u["reserved"] == json!(false)));
+            let listed = env.ok("payjoin_receive_list", json!({ "wallet_id": id }));
+            assert_eq!(listed.as_array().unwrap().len(), 1);
+            assert_keys("payjoin_receive_list", &listed[0], &RECEIVE_KEYS);
+
+            let marked = |env: &mut TestEnv| {
+                let history = env.ok("list_activity", json!({ "wallet_id": id }));
+                history
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|t| t["txid"] == json!(payjoin.txid().to_string()))
+                    .expect("payjoin in history")["payjoin"]
+                    .clone()
+            };
+            assert_eq!(marked(&mut env), json!(true));
+            // Forgotten, the history still says it.
+            assert!(env.ok("payjoin_receive_forget", ids.clone()).is_null());
+            assert_eq!(marked(&mut env), json!(true));
+            let err = env.err("payjoin_receive_step", ids);
+            assert!(err.starts_with("PAYJOIN_NOT_FOUND: "), "{err}");
+        }
+
+        #[test]
+        fn the_keys_come_through_a_relay_of_another_domain() {
+            let (mut env, id, dir, _sent) = receiver(&[80_000]);
+            let urls = serve(&mut env, dir);
+            start(&mut env, &id, None);
+            let urls = urls.lock().unwrap();
+            assert_eq!(urls[0], "https://payjo.in/.well-known/ohttp-gateway");
+            let relay = urls[1].strip_prefix("via ").unwrap();
+            assert!(
+                templar_core::endpoints::DEFAULT_PAYJOIN_OHTTP_RELAYS.contains(&relay),
+                "{relay}"
+            );
+            assert_eq!(urls.len(), 2, "one GET, nothing else: {urls:?}");
+        }
+
+        #[test]
+        fn no_relay_answers_and_no_session_is_made() {
+            let (mut env, id, _dir, _sent) = receiver(&[80_000]);
+            let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+            let log = asked.clone();
+            env.state.payjoin_transport = Some(Arc::new(move |req: &HttpRequest| {
+                log.lock()
+                    .unwrap()
+                    .push(req.proxy.clone().unwrap_or_default());
+                Err("connection refused".to_string())
+            }));
+            let err = env.err("payjoin_receive_start", json!({ "wallet_id": id }));
+            assert!(err.starts_with("PAYJOIN_UNREACHABLE: "), "{err}");
+            // Every listed relay was tried once.
+            let mut asked = asked.lock().unwrap().clone();
+            asked.sort();
+            asked.dedup();
+            assert_eq!(
+                asked.len(),
+                templar_core::endpoints::DEFAULT_PAYJOIN_OHTTP_RELAYS.len()
+            );
+            let listed = env.ok("payjoin_receive_list", json!({ "wallet_id": id }));
+            assert_eq!(listed, json!([]));
+        }
+
+        #[test]
+        fn a_replayed_original_is_refused() {
+            let (mut env, id, dir, _sent) = receiver(&[80_000, 90_000]);
+            let payer = Payer::new(&[200_000]);
+            let a = start(&mut env, &id, None);
+            let b = start(&mut env, &id, None);
+            assert_ne!(a["address"], b["address"], "an open link keeps its address");
+            let original = payer.original(a["address"].as_str().unwrap(), 50_000);
+            Payer::send(&dir, a["uri"].as_str().unwrap(), &original);
+            let ra = env.ok("payjoin_receive_step", ids(&id, &a));
+            assert_eq!(ra["state"], json!("request_ready"), "{ra}");
+
+            // The same coins offered to the other link.
+            let replay = payer.original(b["address"].as_str().unwrap(), 50_000);
+            assert_eq!(
+                replay.unsigned_tx.input[0].previous_output,
+                original.unsigned_tx.input[0].previous_output
+            );
+            Payer::send(&dir, b["uri"].as_str().unwrap(), &replay);
+            let rb = env.ok("payjoin_receive_step", ids(&id, &b));
+            assert_eq!(rb["state"], json!("failed"), "{rb}");
+            assert_eq!(rb["reason_code"], json!("original_rejected"), "{rb}");
+            assert!(
+                rb["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("offered by an earlier Original"),
+                "{rb}"
+            );
+            assert!(rb["proposal"].is_null(), "{rb}");
+            // Rejected: nothing to broadcast, and it can be forgotten.
+            let err = env.err("payjoin_receive_fallback", ids(&id, &b));
+            assert!(err.starts_with("PAYJOIN_STATE: "), "{err}");
+            assert!(env.ok("payjoin_receive_forget", ids(&id, &b)).is_null());
+        }
+
+        #[test]
+        fn an_original_that_spends_a_coin_of_this_wallet_is_refused() {
+            let (mut env, id, dir, _sent) = receiver(&[80_000, 90_000]);
+            let s = start(&mut env, &id, None);
+            // This wallet pays its own link.
+            let original = Payer::original_from(
+                env.state.bitcoin.as_ref().unwrap(),
+                s["address"].as_str().unwrap(),
+                30_000,
+            );
+            Payer::send(&dir, s["uri"].as_str().unwrap(), &original);
+            let r = env.ok("payjoin_receive_step", ids(&id, &s));
+            assert_eq!(r["state"], json!("failed"), "{r}");
+            assert_eq!(r["reason_code"], json!("original_rejected"), "{r}");
+            assert!(
+                r["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("spends no coin of this wallet"),
+                "{r}"
+            );
+        }
+
+        #[test]
+        fn with_no_coin_to_add_the_original_itself_is_proposed() {
+            let (mut env, id, dir, _sent) = receiver(&[]);
+            let s = start(&mut env, &id, Some(40_000));
+            assert_eq!(s["can_contribute"], json!(false));
+            let payer = Payer::new(&[100_000]);
+            let original = payer.original(s["address"].as_str().unwrap(), 40_000);
+            let (polling, events) = Payer::send(&dir, s["uri"].as_str().unwrap(), &original);
+            let ids = ids(&id, &s);
+            let r = env.ok("payjoin_receive_step", ids.clone());
+            assert_eq!(r["state"], json!("request_ready"), "{r}");
+            assert_eq!(r["can_contribute"], json!(false));
+            assert!(r["proposal"]["contributed"].is_null(), "{r}");
+            assert_eq!(r["proposal"]["receive_sats"], json!(40_000));
+            assert_eq!(r["proposal"]["fee_contribution_sats"], json!(0));
+            let sent = env.ok("payjoin_receive_finish", ids.clone());
+            assert_eq!(sent["state"], json!("proposal_sent"), "{sent}");
+            let proposal = Payer::proposal(&dir, &polling, &events);
+            let tx = payer.sign(&proposal);
+            assert_eq!(tx.txid(), original.unsigned_tx.txid());
+            record(&env, &tx);
+            let done = env.ok("payjoin_receive_step", ids);
+            assert_eq!(done["state"], json!("paid_original"), "{done}");
+            assert_eq!(done["reason_code"], json!("original_seen"), "{done}");
+        }
+
+        #[test]
+        fn a_frozen_coin_is_never_added_nor_signed() {
+            let (mut env, id, dir, _sent) = receiver(&[80_000, 90_000]);
+            let utxos = env.ok("list_utxos", json!({ "wallet_id": id, "chain": "BTC" }));
+            let coins = outpoints(&utxos);
+            let value = |op: &str| utxo(&utxos, op)["amount"].as_i64().unwrap();
+            let (big, small) = if value(&coins[0]) == 90_000 {
+                (coins[0].clone(), coins[1].clone())
+            } else {
+                (coins[1].clone(), coins[0].clone())
+            };
+            let freeze = |op: &str, frozen: bool| json!({ "wallet_id": id, "chain": "BTC", "outpoints": [op], "frozen": frozen });
+            env.ok("set_utxos_frozen", freeze(&big, true));
+
+            let s = start(&mut env, &id, None);
+            let payer = Payer::new(&[200_000]);
+            let original = payer.original(s["address"].as_str().unwrap(), 50_000);
+            Payer::send(&dir, s["uri"].as_str().unwrap(), &original);
+            let ids = ids(&id, &s);
+            let r = env.ok("payjoin_receive_step", ids.clone());
+            assert_eq!(r["state"], json!("request_ready"), "{r}");
+            assert_eq!(r["proposal"]["contributed"]["outpoint"], json!(small));
+
+            // Frozen after the proposal was built: not signed, the session
+            // waits; unfrozen, it goes on.
+            env.ok("set_utxos_frozen", freeze(&small, true));
+            let err = env.err("payjoin_receive_finish", ids.clone());
+            assert!(err.contains("frozen"), "{err}");
+            let still = env.ok("payjoin_receive_step", ids.clone());
+            assert_eq!(still["state"], json!("request_ready"), "{still}");
+            env.ok("set_utxos_frozen", freeze(&small, false));
+            let sent = env.ok("payjoin_receive_finish", ids);
+            assert_eq!(sent["state"], json!("proposal_sent"), "{sent}");
+        }
+
+        /// A session at `request_ready`, its payer and the Original.
+        fn ready(env: &mut TestEnv, id: &str, dir: &Directory) -> (Value, Payer, BdkPsbt) {
+            let s = start(env, id, None);
+            let payer = Payer::new(&[200_000]);
+            let original = payer.original(s["address"].as_str().unwrap(), 50_000);
+            Payer::send(dir, s["uri"].as_str().unwrap(), &original);
+            let r = env.ok("payjoin_receive_step", ids(id, &s));
+            assert_eq!(r["state"], json!("request_ready"), "{r}");
+            (r, payer, original)
+        }
+
+        #[test]
+        fn finish_signs_only_the_proposal_that_was_checked() {
+            let (mut env, id, dir, _sent) = receiver(&[80_000]);
+            let (r, _payer, _original) = ready(&mut env, &id, &dir);
+            let ids = ids(&id, &r);
+            // The stored proposal is changed: an output pays this wallet less.
+            let path = file_of(&env, &id, &r);
+            let mut file: Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let mut psbt =
+                WalletManager::psbt_from_base64(file["proposal_psbt"].as_str().unwrap()).unwrap();
+            psbt.unsigned_tx.output[0].value -= 1_000;
+            file["proposal_psbt"] = json!(WalletManager::psbt_to_base64(&psbt));
+            std::fs::write(&path, file.to_string()).unwrap();
+            no_network(&mut env);
+            let err = env.err("payjoin_receive_finish", ids.clone());
+            assert!(err.starts_with("PAYJOIN_STATE: "), "{err}");
+            assert!(err.contains("not the one that was checked"), "{err}");
+            let failed = env.ok("payjoin_receive_step", ids.clone());
+            assert_eq!(failed["state"], json!("failed"), "{failed}");
+            assert_eq!(failed["reason_code"], json!("proposal_failed"), "{failed}");
+            // Nothing was signed: the log still waits for a signature.
+            let file: Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert!(!file["log"].to_string().contains("FinalizedProposal"));
+        }
+
+        #[test]
+        fn a_coin_spent_elsewhere_ends_the_payjoin_but_not_the_payment() {
+            let (mut env, id, dir, sent) = receiver(&[80_000]);
+            let (r, _payer, original) = ready(&mut env, &id, &dir);
+            let ids = ids(&id, &r);
+            let coin = bdk::bitcoin::OutPoint::from_str(
+                r["proposal"]["contributed"]["outpoint"].as_str().unwrap(),
+            )
+            .unwrap();
+            // Another device with the same seed spent the coin.
+            let spend = bdk::bitcoin::Transaction {
+                version: 2,
+                lock_time: bdk::bitcoin::absolute::LockTime::ZERO,
+                input: vec![bdk::bitcoin::TxIn {
+                    previous_output: coin,
+                    ..Default::default()
+                }],
+                output: vec![bdk::bitcoin::TxOut {
+                    value: 79_000,
+                    script_pubkey: bdk::bitcoin::ScriptBuf::new_op_return(&[]),
+                }],
+            };
+            record(&env, &spend);
+            no_network(&mut env);
+            let err = env.err("payjoin_receive_finish", ids.clone());
+            assert!(err.starts_with("PAYJOIN_STATE: "), "{err}");
+            let failed = env.ok("payjoin_receive_step", ids.clone());
+            assert_eq!(failed["state"], json!("failed"), "{failed}");
+            assert_eq!(failed["reason_code"], json!("spent_elsewhere"), "{failed}");
+            // The Original still pays.
+            let fb = env.ok("payjoin_receive_fallback", ids);
+            assert_eq!(fb["txid"], json!(original.unsigned_tx.txid().to_string()));
+            assert_eq!(sent.lock().unwrap().len(), 1);
+        }
+
+        #[test]
+        fn a_session_survives_a_restart_between_step_and_finish() {
+            let (mut env, id, dir, _sent) = receiver(&[80_000]);
+            let s = start(&mut env, &id, None);
+            let payer = Payer::new(&[200_000]);
+            let original = payer.original(s["address"].as_str().unwrap(), 50_000);
+            let (polling, events) = Payer::send(&dir, s["uri"].as_str().unwrap(), &original);
+            let ids = ids(&id, &s);
+            let r = env.ok("payjoin_receive_step", ids.clone());
+            assert_eq!(r["state"], json!("request_ready"), "{r}");
+
+            let data_dir = env.dir.clone();
+            env.keep = true;
+            drop(env);
+            let mut env = TestEnv::kept(data_dir);
+            env.keep = false;
+            serve(&mut env, dir.clone());
+            env.ok("open_wallet", json!({ "wallet_id": id }));
+            // The coin is still held after the restart.
+            let utxos = env.ok("list_utxos", json!({ "wallet_id": id, "chain": "BTC" }));
+            let coin = r["proposal"]["contributed"]["outpoint"].as_str().unwrap();
+            assert_eq!(utxo(&utxos, coin)["reserved"], json!(true));
+
+            let sent = env.ok("payjoin_receive_finish", ids);
+            assert_eq!(sent["state"], json!("proposal_sent"), "{sent}");
+            let proposal = Payer::proposal(&dir, &polling, &events);
+            let tx = payer.sign(&proposal);
+            assert!(tx
+                .input
+                .iter()
+                .any(|i| i.previous_output.to_string() == coin));
+        }
+
+        #[test]
+        fn an_expired_link_ends_without_a_round_and_the_original_can_still_pay() {
+            let (mut env, id, dir, sent) = receiver(&[80_000]);
+            // Expired before anything came: nothing to send, nothing held.
+            let idle = start(&mut env, &id, None);
+            set_expiry(&env, &id, &idle, 1);
+            let s = start(&mut env, &id, None);
+            no_network(&mut env);
+            let e = env.ok("payjoin_receive_step", ids(&id, &idle));
+            assert_eq!(e["state"], json!("expired"), "{e}");
+            assert_eq!(e["reason_code"], json!("expired"), "{e}");
+            let err = env.err("payjoin_receive_fallback", ids(&id, &idle));
+            assert!(err.starts_with("PAYJOIN_STATE: "), "{err}");
+            assert!(env.ok("payjoin_receive_forget", ids(&id, &idle)).is_null());
+
+            // Expired with the Original in hand, before the proposal left.
+            serve(&mut env, dir.clone());
+            let payer = Payer::new(&[200_000]);
+            let original = payer.original(s["address"].as_str().unwrap(), 50_000);
+            Payer::send(&dir, s["uri"].as_str().unwrap(), &original);
+            let ids = ids(&id, &s);
+            let r = env.ok("payjoin_receive_step", ids.clone());
+            assert_eq!(r["state"], json!("request_ready"), "{r}");
+            set_expiry(&env, &id, &s, 1);
+            no_network(&mut env);
+            let err = env.err("payjoin_receive_finish", ids.clone());
+            assert!(err.starts_with("PAYJOIN_STATE: "), "{err}");
+            let e = env.ok("payjoin_receive_step", ids.clone());
+            assert_eq!(e["state"], json!("expired"), "{e}");
+            assert!(e["reason"]
+                .as_str()
+                .unwrap()
+                .contains("payjoin_receive_fallback"));
+            // Its coin is free again.
+            let utxos = env.ok("list_utxos", json!({ "wallet_id": id, "chain": "BTC" }));
+            assert!(utxos
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|u| u["reserved"] == json!(false)));
+
+            let fb = env.ok("payjoin_receive_fallback", ids.clone());
+            let txs = sent.lock().unwrap().clone();
+            assert_eq!(txs.len(), 1);
+            assert_eq!(txs[0].txid(), original.unsigned_tx.txid());
+            assert_eq!(fb["txid"], json!(txs[0].txid().to_string()));
+            let listed = env.ok("payjoin_receive_list", json!({ "wallet_id": id }));
+            let row = &listed.as_array().unwrap()[0];
+            assert_eq!(row["state"], json!("paid_original"), "{row}");
+            // Asked again: the same answer, nothing sent twice.
+            let again = env.ok("payjoin_receive_fallback", ids);
+            assert_eq!(again["txid"], fb["txid"]);
+            assert_eq!(sent.lock().unwrap().len(), 1);
+        }
+
+        #[test]
+        fn the_user_can_take_the_original_instead_of_the_payjoin() {
+            let (mut env, id, dir, sent) = receiver(&[80_000]);
+            let s = start(&mut env, &id, None);
+            let payer = Payer::new(&[200_000]);
+            let original = payer.original(s["address"].as_str().unwrap(), 50_000);
+            Payer::send(&dir, s["uri"].as_str().unwrap(), &original);
+            let ids = ids(&id, &s);
+            env.ok("payjoin_receive_step", ids.clone());
+            env.ok("payjoin_receive_finish", ids.clone());
+            let fb = env.ok("payjoin_receive_fallback", ids.clone());
+            assert_eq!(sent.lock().unwrap()[0].txid(), original.unsigned_tx.txid());
+            assert_eq!(fb["txid"], json!(original.unsigned_tx.txid().to_string()));
+            let listed = env.ok("payjoin_receive_list", json!({ "wallet_id": id }));
+            let row = &listed.as_array().unwrap()[0];
+            assert_eq!(row["state"], json!("paid_original"));
+            assert_eq!(row["reason_code"], json!("user"));
+            assert!(env.ok("payjoin_receive_forget", ids).is_null());
+        }
+
+        #[test]
+        fn only_a_software_wallet_receives_with_payjoin() {
+            let mut env = TestEnv::new();
+            no_network(&mut env);
+            let (btc_a, _) = cosigner_keys(&mut env, MNEMONIC);
+            let (btc_b, _) = cosigner_keys(&mut env, MNEMONIC_B);
+            let summary = env.ok(
+                "create_multisig_wallet",
+                json!({
+                    "name": "Shared",
+                    "required_sigs": 2,
+                    "total_signers": 2,
+                    "cosigner_xpubs": [btc_a, btc_b],
+                    "local_mnemonics": [MNEMONIC],
+                }),
+            );
+            let id = summary["id"].as_str().unwrap().to_string();
+            env.ok("open_wallet", json!({ "wallet_id": id }));
+            let err = env.err("payjoin_receive_start", json!({ "wallet_id": id }));
+            assert!(err.starts_with("PAYJOIN_UNSUPPORTED_WALLET: "), "{err}");
+        }
+
+        #[test]
+        fn amounts_and_ids_are_checked() {
+            let (mut env, id, _dir, _sent) = receiver(&[]);
+            no_network(&mut env);
+            let err = env.err(
+                "payjoin_receive_start",
+                json!({ "wallet_id": id, "amount_sats": 0 }),
+            );
+            assert!(err.starts_with("PAYJOIN_AMOUNT: "), "{err}");
+            for method in [
+                "payjoin_receive_step",
+                "payjoin_receive_finish",
+                "payjoin_receive_fallback",
+                "payjoin_receive_forget",
+            ] {
+                for sid in ["0123456789abcdef", "../../registry"] {
+                    let err = env.err(method, json!({ "wallet_id": id, "id": sid }));
+                    assert!(err.starts_with("PAYJOIN_NOT_FOUND: "), "{method}: {err}");
+                }
+            }
+        }
+
+        /// A BIP 77 payjoin received by a fresh wallet of a Templar
+        /// testlab's Bitcoin regtest: the engine makes the link
+        /// (`payjoin_receive_start`) on an https directory (payjo.in unless
+        /// `TEMPLAR_PAYJOIN_DIRECTORY` names another, its keys fetched
+        /// through a relay's tunnel), another lab wallet pays it with the
+        /// engine's sender, the receiver adds one of its coins
+        /// (`payjoin_receive_step`, `payjoin_receive_finish`). After a block
+        /// both histories mark the transaction as a payjoin. See
+        /// docs/guides/LIVE_TESTS.md.
+        #[test]
+        #[ignore = "needs a scratch Templar testlab and an https payjoin directory with relays that tunnel to it (TEMPLAR_LIVE_TESTLAB_URL; payjo.in and the listed relays unless TEMPLAR_PAYJOIN_DIRECTORY / TEMPLAR_PAYJOIN_OHTTP_RELAYS say otherwise)"]
+        fn live_testlab_payjoin_v2_receive() {
+            let lab = std::env::var("TEMPLAR_LIVE_TESTLAB_URL")
+                .unwrap_or_else(|_| {
+                    panic!("TEMPLAR_LIVE_TESTLAB_URL is not set (docs/guides/LIVE_TESTS.md)")
+                })
+                .trim_end_matches('/')
+                .to_string();
+            let mine = || {
+                super::super::lab_post(
+                    &format!("{lab}/admin/api/mine"),
+                    json!({ "chain": "bitcoin", "blocks": 1 }),
+                );
+            };
+            let fund = |wallet: &mut super::super::LabWallet, sats: &str| {
+                let addr = wallet.address("BTC");
+                super::super::lab_post(
+                    &format!("{lab}/admin/api/send"),
+                    json!({ "network": "bitcoin-regtest", "address": addr, "amount": sats }),
+                );
+            };
+
+            let mut b = super::super::LabWallet::join(&lab, "Live payjoin receiver");
+            fund(&mut b, "0.001");
+            let mut a = super::super::LabWallet::join(&lab, "Live payjoin payer");
+            fund(&mut a, "0.002");
+            mine();
+            b.wait_balance("BTC", "receiver funded", |x| x == 100_000);
+            a.wait_balance("BTC", "payer funded", |x| x == 200_000);
+
+            let link = b.ok("payjoin_receive_start", json!({ "amount_sats": 50_000 }));
+            assert_eq!(link["can_contribute"], json!(true), "{link}");
+            let rids = json!({ "id": link["id"] });
+            let s = a.ok(
+                "payjoin_start",
+                json!({ "uri": link["uri"], "fee_rate": 2.0 }),
+            );
+            let sids = json!({ "id": s["id"] });
+            // The payer posts its Original; the receiver reads it.
+            a.ok("payjoin_step", sids.clone());
+            let mut ready = Value::Null;
+            for _ in 0..6 {
+                ready = b.ok("payjoin_receive_step", rids.clone());
+                if ready["state"] == json!("request_ready") {
+                    break;
+                }
+            }
+            assert_eq!(ready["state"], json!("request_ready"), "{ready}");
+            assert!(!ready["proposal"]["contributed"].is_null(), "{ready}");
+            eprintln!("[live] proposal: {}", ready["proposal"]);
+            let sent = b.ok("payjoin_receive_finish", rids.clone());
+            assert_eq!(sent["state"], json!("proposal_sent"), "{sent}");
+
+            let mut proposal = Value::Null;
+            for _ in 0..6 {
+                proposal = a.ok("payjoin_step", sids.clone());
+                if proposal["state"] == json!("proposal_ready") {
+                    break;
+                }
+            }
+            assert_eq!(proposal["state"], json!("proposal_ready"), "{proposal}");
+            let done = a.ok("payjoin_finish", sids.clone());
+            let txid = done["txid"].as_str().unwrap().to_string();
+            eprintln!("[live] payjoin {txid} broadcast");
+            mine();
+            b.wait_balance("BTC", "receiver paid", |x| x == 150_000);
+            let settled = b.ok("payjoin_receive_step", rids.clone());
+            assert_eq!(settled["state"], json!("completed"), "{settled}");
+            assert_eq!(settled["txid"], json!(txid));
+            for wallet in [&mut a, &mut b] {
+                let history = wallet.ok("list_activity", json!({}));
+                let row = history
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|t| t["txid"] == json!(txid))
+                    .expect("payjoin in history");
+                assert_eq!(row["payjoin"], json!(true), "{row}");
+            }
+            assert!(b.ok("payjoin_receive_forget", rids).is_null());
+            assert!(a.ok("payjoin_forget", sids).is_null());
+        }
     }
 }

@@ -76,11 +76,11 @@ fn is_settled(state: &str) -> bool {
     matches!(state, COMPLETED | FALLBACK)
 }
 
-fn tagged(tag: &str, text: impl std::fmt::Display) -> String {
+pub(crate) fn tagged(tag: &str, text: impl std::fmt::Display) -> String {
     format!("{tag}: {text}")
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -98,7 +98,11 @@ pub(crate) type Transport =
 #[cfg(test)]
 pub(crate) type Broadcaster = Arc<dyn Fn(&Transaction) -> Result<(), String> + Send + Sync>;
 
-fn send_tx(_state: &AppState, btc: &WalletManager, tx: Transaction) -> Result<(), String> {
+pub(crate) fn send_tx(
+    _state: &AppState,
+    btc: &WalletManager,
+    tx: Transaction,
+) -> Result<(), String> {
     #[cfg(test)]
     if let Some(hook) = &_state.payjoin_broadcast {
         return hook(&tx);
@@ -106,7 +110,7 @@ fn send_tx(_state: &AppState, btc: &WalletManager, tx: Transaction) -> Result<()
     btc.broadcast(tx).map(|_| ()).map_err(|e| e.to_string())
 }
 
-fn transport(_state: &AppState) -> Transport {
+pub(crate) fn transport(_state: &AppState) -> Transport {
     #[cfg(test)]
     if let Some(t) = &_state.payjoin_transport {
         return t.clone();
@@ -114,14 +118,23 @@ fn transport(_state: &AppState) -> Transport {
     Arc::new(http_transport)
 }
 
-/// POST through the engine's HTTP client: no redirects, the round's
-/// timeout, a bounded answer, error texts without the URL.
+/// The request through the engine's HTTP client: no redirects, the
+/// round's timeout, a bounded answer, error texts without the URL. A GET
+/// with a proxy (a directory's keys) is tunnelled through that relay.
 fn http_transport(request: &pj::HttpRequest) -> Result<pj::HttpAnswer, String> {
-    let client = templar_core::http::client(request.timeout)?;
-    let builder = client
-        .post(&request.url)
-        .header(reqwest::header::CONTENT_TYPE, request.content_type)
-        .body(request.body.clone());
+    let client = match &request.proxy {
+        Some(relay) => templar_core::http::client_through(request.timeout, relay)?,
+        None => templar_core::http::client(request.timeout)?,
+    };
+    let builder = match request.method {
+        "GET" => client
+            .get(&request.url)
+            .header(reqwest::header::ACCEPT, request.content_type),
+        _ => client
+            .post(&request.url)
+            .header(reqwest::header::CONTENT_TYPE, request.content_type)
+            .body(request.body.clone()),
+    };
     let answer = templar_core::http::send_bytes(builder, request.max_answer_bytes)?;
     Ok(pj::HttpAnswer {
         status: answer.status.as_u16(),
@@ -154,7 +167,7 @@ struct SessionFile {
 }
 
 /// `<bitcoin data root>/payjoin/<wallet_id>`: per wallet, per network.
-fn wallet_dir(state: &AppState, wallet_id: &str) -> Result<PathBuf, String> {
+pub(crate) fn wallet_dir(state: &AppState, wallet_id: &str) -> Result<PathBuf, String> {
     if wallet_id.is_empty()
         || !wallet_id
             .bytes()
@@ -239,6 +252,17 @@ pub(crate) struct Reservations {
 }
 
 impl Reservations {
+    /// Holds `outpoint` for session `id` (a receive session's coin).
+    pub(crate) fn hold(&mut self, outpoint: String, id: String) {
+        self.coins.insert(outpoint, id);
+    }
+
+    /// Lets the proposal whose unsigned txid is `txid` be signed although
+    /// it spends a held coin: its session signs it.
+    pub(crate) fn allow_signing(&mut self, txid: Txid) {
+        self.proposals.insert(txid);
+    }
+
     /// Every reserved outpoint.
     pub(crate) fn coins(&self) -> impl Iterator<Item = &String> {
         self.coins.keys()
@@ -305,10 +329,11 @@ impl Reservations {
     }
 }
 
-/// The reservations of `wallet_id`'s sessions. An unreadable session file
-/// is skipped (and logged): its coins are not held.
+/// The reservations of `wallet_id`'s sessions, sent and received. An
+/// unreadable session file is skipped (and logged): its coins are not held.
 pub(crate) fn reservations(state: &AppState, wallet_id: &str) -> Reservations {
     let mut out = Reservations::default();
+    crate::handlers::payjoin_receive::hold_coins(state, wallet_id, &mut out);
     let Ok(files) = all_sessions(state, wallet_id) else {
         return out;
     };
@@ -352,10 +377,13 @@ pub fn parse_uri(state: &AppState, p: &ParseBitcoinUriParams) -> Result<PaymentU
 // ── payjoin_relays ───────────────────────────────────────────────────────────
 
 /// The OHTTP relays a v2 round may use (`Endpoints::payjoin_ohttp_relays`)
-/// and where the list came from, as origins: a relay URL may carry a path
-/// or credentials, which Settings does not show. Offline.
+/// and the directory a receive session's mailbox lives at
+/// (`Endpoints::payjoin_directory`), with where each came from, as
+/// origins: a URL may carry a path, which Settings does not show. Offline.
 pub fn relays(state: &AppState) -> PayjoinRelaysDto {
-    let resolved = state.endpoints().payjoin_ohttp_relays();
+    let endpoints = state.endpoints();
+    let resolved = endpoints.payjoin_ohttp_relays();
+    let directory = endpoints.payjoin_directory();
     PayjoinRelaysDto {
         relays: resolved
             .value
@@ -363,6 +391,8 @@ pub fn relays(state: &AppState) -> PayjoinRelaysDto {
             .filter_map(|r| pj::origin(r))
             .collect(),
         source: resolved.source.as_str().to_string(),
+        directory: pj::origin(&directory.value).unwrap_or_default(),
+        directory_source: directory.source.as_str().to_string(),
     }
 }
 
@@ -738,7 +768,7 @@ fn on_chain(btc: &WalletManager, file: &SessionFile) -> OnChain {
 }
 
 /// `tx` without its signatures: what a PSBT's `unsigned_tx` is.
-fn unsigned(tx: &Transaction) -> Transaction {
+pub(crate) fn unsigned(tx: &Transaction) -> Transaction {
     let mut tx = tx.clone();
     for input in &mut tx.input {
         input.script_sig = Default::default();
@@ -795,6 +825,11 @@ fn settle(path: &Path, file: &mut SessionFile, state: &str, txid: String) -> Res
     file.session.last_error = None;
     file.received_proposal = None;
     save(path, file)?;
+    if state == COMPLETED {
+        if let (Some(dir), Some(txid)) = (path.parent(), file.session.txid.as_deref()) {
+            record_payjoin(dir, txid);
+        }
+    }
     eprintln!(
         "[payjoin] session {} {state}: {}",
         file.session.id,
@@ -1083,9 +1118,23 @@ pub fn step_locked(state: &mut AppState, p: &PayjoinIdParams) -> Result<PayjoinS
 
 /// Clears a session's in-flight mark when a round ends without
 /// [`finish_round`] (a panic while sending).
-struct InflightGuard<'a> {
+pub(crate) struct InflightGuard<'a> {
     lock: &'a Mutex<AppState>,
     id: Option<String>,
+}
+
+impl<'a> InflightGuard<'a> {
+    pub(crate) fn new(lock: &'a Mutex<AppState>, id: &str) -> Self {
+        Self {
+            lock,
+            id: Some(id.to_string()),
+        }
+    }
+
+    /// The round came back: its own code clears the mark.
+    pub(crate) fn disarm(&mut self) {
+        self.id = None;
+    }
 }
 
 impl Drop for InflightGuard<'_> {
@@ -1112,12 +1161,9 @@ pub fn step_unlocked(lock: &Mutex<AppState>, params: &Value) -> Value {
         Ok(Begin::Round(round)) => round,
         Err(e) => return envelope(Err(e)),
     };
-    let mut guard = InflightGuard {
-        lock,
-        id: Some(round.id.clone()),
-    };
+    let mut guard = InflightGuard::new(lock, &round.id);
     let answer = (round.transport)(&round.prepared.request);
-    guard.id = None;
+    guard.disarm();
     let mut state = relock();
     let result = finish_round(&mut state, round, answer);
     drop(state);
@@ -1145,7 +1191,7 @@ fn envelope(result: Result<PayjoinSessionDto, String>) -> Value {
 
 /// A node that already has the transaction answers with an error; for a
 /// retried broadcast that is success.
-fn already_broadcast(error: &str) -> bool {
+pub(crate) fn already_broadcast(error: &str) -> bool {
     let e = error.to_ascii_lowercase();
     [
         "already in block chain",
@@ -1340,18 +1386,55 @@ pub fn forget(state: &AppState, p: &PayjoinIdParams) -> Result<(), String> {
     Ok(())
 }
 
-/// Txids of the open wallet's completed payjoins, for the history's
-/// `payjoin` flag. Best effort: an unreadable session is left out.
+/// The record of a wallet's completed payjoins, sent and received, that
+/// outlives their sessions: one txid per line.
+const PAYJOINS_FILE: &str = "payjoins.txt";
+
+/// Adds `txid` to the record in `wallet_dir`. Best effort: a failure is
+/// logged, and the session's own file still says it.
+pub(crate) fn record_payjoin(wallet_dir: &Path, txid: &str) {
+    let path = wallet_dir.join(PAYJOINS_FILE);
+    let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+    if text.lines().any(|l| l.trim() == txid) {
+        return;
+    }
+    text.push_str(txid);
+    text.push('\n');
+    if let Err(e) = templar_core::registry::atomic_write(&path, &text) {
+        eprintln!("[payjoin] could not record payjoin {txid}: {e}");
+    }
+}
+
+/// Txids of the open wallet's completed payjoins, sent and received, for
+/// the history's `payjoin` flag: the record, which keeps them after their
+/// sessions are forgotten, and the sessions themselves. Best effort: an
+/// unreadable session is left out.
 pub fn completed_txids(state: &AppState) -> BTreeSet<String> {
     let Some(wallet_id) = state.active_wallet_id.as_deref() else {
         return BTreeSet::new();
     };
-    all_sessions(state, wallet_id)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|f| f.session.state == COMPLETED)
-        .filter_map(|f| f.session.txid)
-        .collect()
+    let mut out: BTreeSet<String> = wallet_dir(state, wallet_id)
+        .ok()
+        .and_then(|dir| std::fs::read_to_string(dir.join(PAYJOINS_FILE)).ok())
+        .map(|text| {
+            text.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    out.extend(
+        all_sessions(state, wallet_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|f| f.session.state == COMPLETED)
+            .filter_map(|f| f.session.txid),
+    );
+    out.extend(crate::handlers::payjoin_receive::completed_txids(
+        state, wallet_id,
+    ));
+    out
 }
 
 #[cfg(test)]

@@ -16,7 +16,7 @@ use crate::types::{
     TxPreviewDto, UtxoDto, WalletInfoDto,
 };
 
-const DUST_THRESHOLD: u64 = 546;
+pub(crate) const DUST_THRESHOLD: u64 = 546;
 
 pub fn get_dashboard(state: &AppState, wallet_id: &str) -> Result<DashboardDto, String> {
     let entry = state.registry.find(wallet_id).ok_or("Wallet not found")?;
@@ -318,7 +318,7 @@ fn get_recent_activity(state: &AppState) -> Result<Vec<RecentActivityDto>, Strin
 /// `preview_fee_bump`): the wallet does not own every input. A child (CPFP)
 /// spending this wallet's change can still speed it up.
 const PAYJOIN_ONLY_CPFP: &str = "This transaction is a payjoin: it also spends the \
-     receiver's coin, so only a child transaction (CPFP) can speed it up";
+     other party's coins, so only a child transaction (CPFP) can speed it up";
 
 /// Txids of the open wallet's completed payjoins (`TransactionDto::payjoin`).
 fn completed_payjoins(state: &AppState) -> std::collections::BTreeSet<String> {
@@ -428,7 +428,7 @@ pub fn list_transactions(state: &AppState) -> Result<Vec<TransactionDto>, String
             let mut bump = (confirmations == 0)
                 .then(|| btc.fee_bump_capabilities(tx.txid, &left_out).ok())
                 .flatten();
-            // A payjoin spends the receiver's coin too: never replaced or
+            // A payjoin spends the other party's coins too: never replaced or
             // cancelled; a child spending our change follows the usual rule.
             if let Some(b) = bump.as_mut().filter(|_| is_payjoin) {
                 b.can_rbf = false;

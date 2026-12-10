@@ -106,6 +106,18 @@ pub const METHODS: &[&str] = &[
     "payjoin_forget",
     #[cfg(feature = "payjoin")]
     "payjoin_relays",
+    #[cfg(feature = "payjoin")]
+    "payjoin_receive_start",
+    #[cfg(feature = "payjoin")]
+    "payjoin_receive_step",
+    #[cfg(feature = "payjoin")]
+    "payjoin_receive_finish",
+    #[cfg(feature = "payjoin")]
+    "payjoin_receive_fallback",
+    #[cfg(feature = "payjoin")]
+    "payjoin_receive_list",
+    #[cfg(feature = "payjoin")]
+    "payjoin_receive_forget",
     "issue_asset",
     "reissue_asset",
     "burn_asset",
@@ -181,6 +193,10 @@ impl TemplarLib {
         #[cfg(feature = "payjoin")]
         if method == "payjoin_step" {
             return handlers::payjoin::step_unlocked(&self.state, params);
+        }
+        #[cfg(feature = "payjoin")]
+        if method == "payjoin_receive_step" {
+            return handlers::payjoin_receive::step_unlocked(&self.state, params);
         }
         match self.state.lock() {
             Ok(mut state) => dispatch::dispatch(&mut state, method, params),

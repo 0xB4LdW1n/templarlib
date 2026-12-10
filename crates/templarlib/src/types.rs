@@ -1364,12 +1364,99 @@ pub struct PayjoinSessionDto {
     pub original: PayjoinOriginalDto,
 }
 
-/// `payjoin_relays`: the OHTTP relays a v2 payjoin may use, as Settings
-/// shows them.
+/// `payjoin_relays`: the OHTTP relays a v2 payjoin may use and the
+/// directory a receive session's mailbox lives at, as Settings shows them.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct PayjoinRelaysDto {
     /// Origins (`scheme://host[:port]`), in the configured order.
     pub relays: Vec<String>,
     /// Where the list came from: `env` | `default`.
     pub source: String,
+    /// Origin of the BIP 77 directory of `payjoin_receive_start`.
+    #[serde(default)]
+    pub directory: String,
+    /// Where the directory came from: `env` | `default`.
+    #[serde(default)]
+    pub directory_source: String,
+}
+
+// ── Payjoin receive (BIP 77) ─────────────────────────────────────────────────
+
+#[derive(Deserialize, Debug)]
+pub struct PayjoinReceiveStartParams {
+    pub wallet_id: String,
+    /// Put in the link as its amount; the sender may pay another.
+    #[serde(default)]
+    pub amount_sats: Option<i64>,
+    /// Put in the link as its BIP 21 label.
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+/// The coin this wallet adds to a payjoin it receives.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct PayjoinContributionDto {
+    pub outpoint: String,
+    pub amount_sats: i64,
+}
+
+/// The proposal a receive session built from the sender's Original, as
+/// it was checked: what this wallet signs.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct PayjoinReceiveProposalDto {
+    pub inputs: Vec<PayjoinIoDto>,
+    pub outputs: Vec<PayjoinIoDto>,
+    /// Fee of the payjoin transaction.
+    pub fee_sats: i64,
+    /// Null when no coin of this wallet could be added: the proposal is
+    /// then the Original itself.
+    pub contributed: Option<PayjoinContributionDto>,
+    /// What the payjoin pays this wallet minus the coin it adds.
+    pub receive_sats: i64,
+    /// What this wallet pays toward the fee for the coin it adds:
+    /// `received_sats` minus `receive_sats`.
+    pub fee_contribution_sats: i64,
+}
+
+/// A payjoin receive session (`payjoin_receive_start`, …).
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct PayjoinReceiveSessionDto {
+    pub id: String,
+    /// "waiting" | "request_ready" | "proposal_sent" | "completed" |
+    /// "paid_original" | "expired" | "failed".
+    pub state: String,
+    /// The address the link pays.
+    pub address: String,
+    pub amount_sats: Option<i64>,
+    pub label: Option<String>,
+    /// The `bitcoin:…&pj=…` link to show (QR). It carries the mailbox and
+    /// its key: never log it.
+    pub uri: String,
+    /// Unix seconds.
+    pub created_at: i64,
+    /// Unix seconds: the directory stops holding the mailbox.
+    pub expires_at: i64,
+    /// Origin of the directory.
+    pub endpoint: String,
+    /// A coin of this wallet can be added: when the session was made, then
+    /// whether one was added once the Original came.
+    pub can_contribute: bool,
+    /// The sender's Original, once it came.
+    pub original_txid: Option<String>,
+    /// What the Original pays this wallet.
+    pub received_sats: Option<i64>,
+    /// The Original's inputs, outputs and fee, once it came; an input's
+    /// amount is 0 and the fee 0 when the Original was rejected before its
+    /// inputs were read.
+    pub original: Option<PayjoinOriginalDto>,
+    pub proposal: Option<PayjoinReceiveProposalDto>,
+    /// The transaction that paid: the payjoin (`completed`) or the Original
+    /// (`paid_original`).
+    pub txid: Option<String>,
+    /// Why the last round did not get through (the session is unchanged).
+    pub last_error: Option<String>,
+    /// Why the session failed or expired, or did not end as a payjoin.
+    pub reason: Option<String>,
+    /// The same as a stable code hosts match (docs/API.md).
+    pub reason_code: Option<String>,
 }

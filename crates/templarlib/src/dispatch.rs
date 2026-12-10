@@ -11,6 +11,8 @@ use crate::handlers::hw;
 use crate::handlers::liquid;
 #[cfg(feature = "payjoin")]
 use crate::handlers::payjoin;
+#[cfg(feature = "payjoin")]
+use crate::handlers::payjoin_receive;
 use crate::handlers::peg;
 use crate::handlers::registry as reg;
 use crate::handlers::swaps;
@@ -39,7 +41,7 @@ use crate::types::{
 #[cfg(feature = "payjoin")]
 use crate::types::{
     ParseBitcoinUriParams, PayjoinFallbackParams, PayjoinFinishParams, PayjoinIdParams,
-    PayjoinStartParams,
+    PayjoinReceiveStartParams, PayjoinStartParams,
 };
 #[cfg(feature = "protocol")]
 use crate::types::{ProtocolCheckParams, ProtocolIsCheckParams};
@@ -692,6 +694,57 @@ fn try_dispatch(state: &mut AppState, method: &str, params: &Value) -> Result<Va
                 serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
             ensure_wallet_open(state, &p.wallet_id)?;
             payjoin::forget(state, &p).map(|_| Value::Null)
+        }
+
+        // ── Payjoin receive (BIP 77) ─────────────────────────────────────────
+        #[cfg(feature = "payjoin")]
+        "payjoin_receive_start" => {
+            let p: PayjoinReceiveStartParams =
+                serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
+            ensure_wallet_open(state, &p.wallet_id)?;
+            payjoin_receive::start(state, &p).map(|v| serde_json::to_value(v).unwrap())
+        }
+
+        // `TemplarLib::call` runs this round outside the engine lock
+        // (`payjoin_receive::step_unlocked`); this arm runs it inside.
+        #[cfg(feature = "payjoin")]
+        "payjoin_receive_step" => {
+            let p: PayjoinIdParams =
+                serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
+            ensure_wallet_open(state, &p.wallet_id)?;
+            payjoin_receive::step_locked(state, &p).map(|v| serde_json::to_value(v).unwrap())
+        }
+
+        #[cfg(feature = "payjoin")]
+        "payjoin_receive_finish" => {
+            let p: PayjoinIdParams =
+                serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
+            ensure_wallet_open(state, &p.wallet_id)?;
+            payjoin_receive::finish(state, &p).map(|v| serde_json::to_value(v).unwrap())
+        }
+
+        #[cfg(feature = "payjoin")]
+        "payjoin_receive_fallback" => {
+            let p: PayjoinIdParams =
+                serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
+            ensure_wallet_open(state, &p.wallet_id)?;
+            payjoin_receive::fallback(state, &p)
+        }
+
+        #[cfg(feature = "payjoin")]
+        "payjoin_receive_list" => {
+            let p: WalletIdParams =
+                serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
+            ensure_wallet_open(state, &p.wallet_id)?;
+            payjoin_receive::list(state, &p.wallet_id).map(|v| serde_json::to_value(v).unwrap())
+        }
+
+        #[cfg(feature = "payjoin")]
+        "payjoin_receive_forget" => {
+            let p: PayjoinIdParams =
+                serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
+            ensure_wallet_open(state, &p.wallet_id)?;
+            payjoin_receive::forget(state, &p).map(|_| Value::Null)
         }
 
         // ── Liquid asset operations ───────────────────────────────────────────

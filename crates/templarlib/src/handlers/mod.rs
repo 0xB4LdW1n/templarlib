@@ -13,6 +13,8 @@ pub mod hw;
 pub mod liquid;
 #[cfg(feature = "payjoin")]
 pub mod payjoin;
+#[cfg(feature = "payjoin")]
+pub mod payjoin_receive;
 pub mod peg;
 pub mod registry;
 pub mod swaps;
