@@ -1003,7 +1003,8 @@ The flow: `parse_bitcoin_uri` → `payjoin_start` (builds and signs the
 the user reviews `proposal` → `payjoin_finish` signs and broadcasts the
 payjoin. At any moment before `completed`, `payjoin_fallback` broadcasts
 the Original instead: the payment always goes through. The host decides
-how long to wait (the app: 60 s, then `payjoin_fallback`). Once the
+how long to wait (the app waits as long as the session lives and sends
+the Original only when the user chooses to). Once the
 Original has left this device, the user may also call the payment off:
 `payjoin_cancel_preview` and `payjoin_cancel` spend its coins back to the
 wallet at a small fee, which voids it.
@@ -1139,7 +1140,7 @@ Original, the payjoin, another. The ways out, in short:
 - **The payjoin goes out**: `payjoin_finish` → `completed`. If its answer
   was lost, `payjoin_finish` again: the node's "already known" counts as
   success, and once synced the history settles it without a broadcast.
-- **The Original goes out**: `payjoin_fallback` (the app after 60 s), or
+- **The Original goes out**: `payjoin_fallback` (the app when the user chooses), or
   the receiver broadcasts it; either way `fallback`.
 - **Neither can**: another transaction took a coin; once the history
   shows it, `payjoin_forget`.
