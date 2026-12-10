@@ -1,6 +1,6 @@
 # Running the ignored tests
 
-`cargo test --workspace` is offline and is the gate. Sixteen tests are
+`cargo test --workspace` is offline and is the gate. Eighteen tests are
 `#[ignore]`d because they need something the gate does not have: a local
 Elements regtest node, a running Templar testlab, a payjoin directory, a
 running Templar Protocol site, a public Electrum server, a public faucet,
@@ -212,6 +212,31 @@ cargo test -p templarlib live_testlab_payjoin_v2_pays_a_given_link -- --ignored 
 
 Last run: 2026-12-10, payjoin-cli 1.0.0 as receiver, directory
 `https://payjo.in`, the engine's default relays, passed.
+
+### Receiving with payjoin
+
+| Test | Crate | What it proves |
+|---|---|---|
+| `live_testlab_payjoin_v2_receive` | templarlib | the engine on both sides of a BIP 77 payjoin: two fresh wallets join the lab (B, the receiver, 0.001 BTC; A, the payer, 0.002); B makes a 50 000-sat link with `payjoin_receive_start` (its keys fetched through a relay) and must be able to add a coin; A pays it with `payjoin_start` and one `payjoin_step`; B's `payjoin_receive_step` reaches `request_ready` with a coin added, `payjoin_receive_finish` signs and posts (`proposal_sent`); A's steps reach `proposal_ready` and `payjoin_finish` broadcasts; after a block B holds 150 000 sats, B's session is `completed` with that txid, both wallets' `list_activity` rows have `payjoin: true`, and both sessions are forgotten |
+
+The receiver needs an `https://` directory: its OHTTP keys are fetched
+through a relay with `CONNECT`, which cannot tunnel to plain HTTP, so the
+local two-mailroom setup above does not serve it. By default the engine
+uses `https://payjo.in` and its built-in relays, as a user's wallet
+would; the relays must accept `CONNECT` to the directory
+(payjoin-mailroom does). The directory is network-agnostic, so the lab's
+regtest coins are fine. Not run yet.
+
+| Variable | Effect |
+|---|---|
+| `TEMPLAR_LIVE_TESTLAB_URL` | the scratch lab's base URL (required) |
+| `TEMPLAR_PAYJOIN_DIRECTORY` | another `https://` directory (optional) |
+| `TEMPLAR_PAYJOIN_OHTTP_RELAYS` | other relays, none on the directory's domain (optional) |
+
+```bash
+TEMPLAR_LIVE_TESTLAB_URL=http://127.0.0.1:<scratch lab port> \
+cargo test -p templarlib live_testlab_payjoin_v2_receive -- --ignored --nocapture
+```
 
 ## Against SideSwap's public testnet API
 

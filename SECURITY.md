@@ -56,6 +56,11 @@ Particularly interesting:
   the payee less without output substitution; or a session that ends
   with neither the payjoin nor the Original broadcastable
   ([Payjoin](#payjoin));
+- a payjoin sender that gets a receiving wallet to sign anything but its
+  one added coin, to sign a proposal that pays it less than the Original
+  plus that coin minus the capped fee share, to add a frozen or held coin,
+  or to reveal which coins it owns by replaying Originals
+  ([Payjoin receive](#payjoin-receive));
 - a mainnet key, coin or proposal that gets signed;
 - a server the wallet reads (a test server, the order book or HTLC
   coordinator, SideSwap, an Electrum or Esplora server) that makes it pay,
@@ -130,6 +135,47 @@ Original's inputs all present and unchanged, no frozen coin, what leaves
 the wallet at most the Original's outflow plus the offered contribution,
 the payee output not lowered without output substitution, and no absurd
 fee. Only then is the proposal shown, and signed on `payjoin_finish`.
+
+## Payjoin receive
+
+Payjoin receive (feature `payjoin`, BIP 77 only) lets a sender's
+transaction spend one coin of this wallet, signed by the engine without
+a further confirmation (the host asks the user once, when the link is
+made). Only single-signature software wallets receive this way.
+
+- **The sender** learns one coin of the wallet (the one added) and its
+  address; that is what payjoin trades for the privacy it gives both
+  sides. An Original that offers a coin an earlier Original offered is
+  refused (the offered coins are remembered per wallet, also after a
+  session is forgotten), so a sender cannot probe the wallet's coins by
+  replaying one payment to many links. An Original that spends a coin of
+  this wallet is refused.
+- **The relay and the directory** learn what they learn for a sender
+  (above). The directory's keys are fetched through a relay too (a GET
+  tunnelled with `CONNECT`), so the directory never sees this device's
+  address; that is why the directory must be an `https://` URL.
+- **What gets signed.** One input: the coin the engine picked
+  (confirmed, P2WPKH, neither frozen nor held by another session), with
+  `WalletManager::sign_payjoin_input`, which refuses a proposal where that
+  coin is described differently from the wallet's own record or another
+  input is the wallet's, and leaves every other input untouched. Right
+  before signing, `payjoin_receive_finish` checks again, under the lock,
+  that the proposal is the one that was checked, that the coin is still an
+  unspent coin of the wallet worth the same, that it is not frozen or held
+  (`BtcHolds`), and that the proposal spends the Original's inputs and
+  that coin only and pays this wallet at least what the Original paid
+  plus the whole coin, minus a fee share capped at the coin's weight
+  (272 wu) at the Original's fee rate. A failed check signs nothing.
+- **The fallback.** The sender's Original, once it passed the checks, is
+  stored and stays broadcastable (`payjoin_receive_fallback`) whatever
+  happens to the payjoin; the coin added is held from the moment the
+  proposal is built until the session ends, so no other transaction of
+  the wallet can make the payjoin invalid behind the sender's back.
+- **The session file** holds the link, the crate's event log with the
+  mailbox's HPKE secret key (it reads that link's messages, nothing
+  else), the Original and the proposal; no wallet key. It is never
+  logged, nor is the link: the engine logs a session id, its state and
+  txids.
 
 Out of scope: the hosts (the Templar Wallet app, its terminal client, the
 Templar Protocol server) live in their own repositories; report there. A

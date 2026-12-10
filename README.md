@@ -54,12 +54,13 @@ back as a value, never as a panic or an exception.
 
 ## Features
 
-Both are on by default.
+All three are on by default.
 
 | Feature | Adds | Turn it off when |
 |---|---|---|
 | `hardware` | USB signers: Ledger and other HID devices, Jade over serial, HWI. Needs `libudev` on Linux. | The target has no USB stack (the Android build). The hardware methods stay in the method list and answer `HW_UNSUPPORTED: …`. |
 | `protocol` | The wallet side of Templar Protocol: `get_protocol_escrow_xpub`, `protocol_check_pset`, `protocol_is_check_pset`. | The host never talks to the protocol. The three methods disappear from the list. |
+| `payjoin` | Payjoin on Bitcoin: sending (BIP 78 and BIP 77) and receiving (BIP 77), through the `payjoin` crate. | The host never uses payjoin. `parse_bitcoin_uri` and the `payjoin_*` methods disappear from the list. |
 
 ```bash
 cargo build -p templarlib --no-default-features --features protocol

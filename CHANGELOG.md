@@ -72,6 +72,36 @@ with 0, any release may change the method contract.
   rounds, `check_proposal`), `http::send_bytes`,
   `WalletManager::own_utxo` and `restore_own_psbt_data`;
   `reject_absurd_fee` is public.
+- Payjoin receive, BIP 77 only, behind the same feature:
+  `payjoin_receive_start`, `payjoin_receive_step`,
+  `payjoin_receive_finish`, `payjoin_receive_fallback`,
+  `payjoin_receive_list`, `payjoin_receive_forget`. A single-signature
+  software wallet makes a `bitcoin:…&pj=` link; when a sender's Original
+  arrives the engine runs every check of the payjoin crate (the broadcast
+  check assumed: an interactive receiver), adds one confirmed P2WPKH coin
+  that is neither frozen nor held, sets the fee at the Original's rate
+  with its own share capped at that coin's weight, and signs that one
+  input in `payjoin_receive_finish` after checking the stored proposal
+  again (it never signs a proposal paying it less than the Original plus
+  the coin, minus that share). `payjoin_receive_step` runs its round
+  outside the engine lock like `payjoin_step`. The Original stays the
+  fallback (`payjoin_receive_fallback`). The added coin is reserved from
+  `request_ready` until the session ends; the coins Originals offer are
+  remembered per wallet against replays. Other wallet kinds are refused
+  with the new tag `PAYJOIN_UNSUPPORTED_WALLET`; a directory whose keys
+  no relay could fetch, with `PAYJOIN_UNREACHABLE`.
+- The receive directory: `TEMPLAR_PAYJOIN_DIRECTORY`, else
+  `https://payjo.in` (`Endpoints::payjoin_directory`); its OHTTP keys are
+  fetched through a relay (`CONNECT`), never directly. `payjoin_relays`
+  gains `directory` and `directory_source`.
+- A completed payjoin, sent or received, is recorded beside the sessions,
+  so its `list_activity` row keeps `payjoin: true` after the session is
+  forgotten. The CPFP-only reason now reads "it also spends the other
+  party's coins", true on both sides.
+- `templar-core`: `bitcoin::payjoin_receive` (keys, receiver rounds,
+  `check_original`, `proposal_facts`, `finalize`),
+  `http::client_through`, `WalletManager::sign_payjoin_input`;
+  `bitcoin::payjoin::HttpRequest` gains `method` and `proxy`.
 
 ## [0.4.0] — 2026-11-19
 

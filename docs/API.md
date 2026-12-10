@@ -6,13 +6,13 @@ Every method `TemplarLib::call` accepts, read from
 `crates/templarlib/src/types.rs`. When this page and the code disagree, the
 code is right and this page has a bug.
 
-**111 methods** with the default features (`METHODS` in
+**117 methods** with the default features (`METHODS` in
 `crates/templarlib/src/lib.rs`, also `TemplarLib::methods()`):
 
 - 100 always present;
 - 3 only with the `protocol` feature, marked **[protocol]**: without it they
   are absent from `METHODS` and answer `Unknown method`;
-- 8 only with the `payjoin` feature, marked **[payjoin]**: the same,
+- 14 only with the `payjoin` feature, marked **[payjoin]**: the same,
   absent and `Unknown method` without it;
 - 14 of the 100 marked **[hardware]** need the `hardware` feature: without it
   they stay in `METHODS` and answer `HW_UNSUPPORTED: Hardware wallets over
@@ -93,7 +93,7 @@ the HTLC coordinator, public Electrum servers.
 | `HW_UNSUPPORTED: …` | A [hardware] method in a build without `hardware`. |
 | `LIQUID_HW_UNSUPPORTED: …` | A Liquid asset on a Bitcoin-only hardware or air-gap path. |
 | Hardware tags `HWI_MISSING`, `HWI_PERMISSION`, `DEVICE_NOT_READY`, `DEVICE_NOT_FOUND`, `SIGNING_FAILED` | Prefixes of device errors; the text after the tag explains. |
-| Payjoin tags `PAYJOIN_INVALID_URI`, `PAYJOIN_WRONG_NETWORK`, `PAYJOIN_AMOUNT`, `PAYJOIN_NEEDS_SIGNED_PSBT`, `PAYJOIN_INVALID_PSBT`, `PAYJOIN_NOT_FOUND`, `PAYJOIN_STATE`, `PAYJOIN_BUSY`, `PAYJOIN_NO_RELAY`, `PAYJOIN_ORIGINAL_EXPOSED`, `PAYJOIN_RESERVED` | Prefixes of payjoin refusals ([Payjoin send](#payjoin-send-bip-78--bip-77)). `PAYJOIN_RESERVED` also comes from every Bitcoin builder and signer ([Reserved coins](#reserved-coins)). |
+| Payjoin tags `PAYJOIN_INVALID_URI`, `PAYJOIN_WRONG_NETWORK`, `PAYJOIN_AMOUNT`, `PAYJOIN_NEEDS_SIGNED_PSBT`, `PAYJOIN_INVALID_PSBT`, `PAYJOIN_NOT_FOUND`, `PAYJOIN_STATE`, `PAYJOIN_BUSY`, `PAYJOIN_NO_RELAY`, `PAYJOIN_ORIGINAL_EXPOSED`, `PAYJOIN_RESERVED`, `PAYJOIN_UNREACHABLE`, `PAYJOIN_UNSUPPORTED_WALLET` | Prefixes of payjoin refusals ([Payjoin send](#payjoin-send-bip-78--bip-77), [Payjoin receive](#payjoin-receive-bip-77)). `PAYJOIN_RESERVED` also comes from every Bitcoin builder and signer ([Reserved coins](#reserved-coins)). |
 | Order-book tags `BOOK_RATE_LIMITED`, `BOOK_CHAIN_UNREACHABLE`, `BOOK_DUPLICATE`, `BOOK_PUBLISH_DISABLED`, `BOOK_REJECTED`, `BOOK_UNAVAILABLE`, `BOOK_UNREACHABLE` | Prefixes of `swap_publish` refusals ([`swap_publish`](#swap_publish)). |
 
 Hosts should key on the tags, not on the text after them.
@@ -807,15 +807,17 @@ int, is_replaceable: bool, can_rbf: bool, can_cpfp: bool, can_cancel: bool,
 fee_bump_unavailable_reason: string?, note?, counterparty?,
 fiat_estimate?, asset_id: string? (Liquid rows), metadata_source,
 payjoin: bool}]`. `payjoin` is true on the Bitcoin row of a transaction
-that is the final one of a `completed` payjoin session of this wallet
-([`payjoin_finish`](#payjoin_finish)); false otherwise and on Liquid rows.
-A payjoin also spends the receiver's coin, so it is never replaced or
+that is the final one of a `completed` payjoin session of this wallet,
+sent ([`payjoin_finish`](#payjoin_finish)) or received
+([Payjoin receive](#payjoin-receive-bip-77)), also after the session is
+forgotten; false otherwise and on Liquid rows.
+A payjoin also spends the other party's coins, so it is never replaced or
 cancelled: its row has `can_rbf` and `can_cancel` false. `can_cpfp`
 follows the usual rule (true while it is unconfirmed and this wallet has
 a spendable output of it, its change), and then
 `fee_bump_unavailable_reason` is null as for any transaction a child can
 speed up. With no such output it reads `This transaction is a payjoin: it
-also spends the receiver's coin, so only a child transaction (CPFP) can
+also spends the other party's coins, so only a child transaction (CPFP) can
 speed it up, and no spendable output of this wallet is available`.
 Errors: the common ones.
 
@@ -955,9 +957,9 @@ effective_fee_rate: f64, total_fee_sats: int}`. Sign the PSBT with
 be sped up with RBF or CPFP`; the reason RBF / CPFP / cancel is not
 possible; `PAYJOIN_RESERVED` for an RBF or cancel of a transaction whose
 output an open payjoin session's Original spends; `This transaction is a
-payjoin: it also spends the receiver's coin, so only a child transaction
-(CPFP) can speed it up` for `cancel` or method `rbf` on a completed
-payjoin. On a payjoin `auto` means CPFP; the child spends this wallet's
+payjoin: it also spends the other party's coins, so only a child
+transaction (CPFP) can speed it up` for `cancel` or method `rbf` on a
+completed payjoin. On a payjoin `auto` means CPFP; the child spends this wallet's
 change of it, an ordinary coin once the session is `completed`.
 
 ### `build_unsigned_psbt`
@@ -989,8 +991,9 @@ Returns: `string`, the txid. Errors: not finalizable; broadcast errors.
 
 **[payjoin]**: the eight methods below, absent without the feature.
 Pay a payjoin URI: the receiver adds one of its own coins to the payment,
-so the transaction does not show which coins are whose. The engine is the
-sender only. Both protocol versions: v1 (BIP 78, a `pj=` HTTPS endpoint
+so the transaction does not show which coins are whose. This section is
+the sending side; [Payjoin receive](#payjoin-receive-bip-77) is the other.
+Both protocol versions: v1 (BIP 78, a `pj=` HTTPS endpoint
 the receiver runs) and v2 (BIP 77, asynchronous through a directory and an
 OHTTP relay). The app offers v2; v1 stays in the engine.
 
@@ -1128,7 +1131,9 @@ Until one of these, the session holds its coins and
 From `payjoin_start` until the session is `completed`, `fallback` or
 forgotten, the inputs of its Original are **reserved**: the receiver may
 still broadcast the Original (or, once signed, the payjoin), so no other
-transaction of this wallet may spend them.
+transaction of this wallet may spend them. A receive session holds the
+one coin it adds the same way, from `request_ready` until it ends
+([Payjoin receive](#payjoin-receive-bip-77)).
 
 | States that hold their coins | States that release them |
 |---|---|
@@ -1154,7 +1159,8 @@ beside `state`, and nothing needs undoing by hand.
   Original spends; `list_activity` shows no RBF or cancel for it.
 - Exempt: the session's own `payjoin_finish` and `payjoin_fallback`, and
   signing (not broadcasting) the `proposal_psbt` of a `proposal_ready`
-  session through `sign_psbt` or `sign_psbt_hw`.
+  session through `sign_psbt` or `sign_psbt_hw`; a receive session's own
+  proposal while it is `request_ready`.
 
 The release is immediate: until the next sync the wallet still lists the
 coin, now spent by the broadcast transaction, as unspent (as after any
@@ -1306,10 +1312,14 @@ transaction), a coin of the Original frozen since, broadcast errors
 
 ### `payjoin_relays`
 
-**[payjoin]**. The OHTTP relays a v2 round may go through, for display
-(Settings). Offline; no wallet needed; no parameters.
+**[payjoin]**. The OHTTP relays a v2 round may go through and the
+directory a receive link's mailbox lives at, for display (Settings).
+Offline; no wallet needed; no parameters.
 
-Returns: `{relays: [string], source: "env" | "default"}`. `relays` are
+Returns: `{relays: [string], source: "env" | "default", directory:
+string, directory_source: "env" | "default"}`. `directory` is the origin
+of the directory `payjoin_receive_start` uses
+(`TEMPLAR_PAYJOIN_DIRECTORY`, else `https://payjo.in`). `relays` are
 origins (`scheme://host[:port]`, no path or credentials) in the
 configured order; a round starts from a random one per session and skips
 any on the directory's own domain. `source` follows the
@@ -1347,6 +1357,253 @@ so the session ends only with `payjoin_finish` or `payjoin_fallback`.
 | `id` | string | yes |
 
 Returns: `null`. Errors: `PAYJOIN_NOT_FOUND`, `PAYJOIN_ORIGINAL_EXPOSED`.
+
+## Payjoin receive (BIP 77)
+
+**[payjoin]**: the six methods below, absent without the feature.
+Receive with a payjoin link: a sender pays a `bitcoin:<address>?pj=…`
+link, this wallet adds one of its own coins to the payment, and the
+transaction no longer shows which coins are whose. BIP 77 (v2) only: the
+link's mailbox lives at a directory, every request goes through an OHTTP
+relay, and sender and receiver need not be online together. The sending
+side is [Payjoin send](#payjoin-send-bip-78--bip-77).
+
+The flow: `payjoin_receive_start` (makes the link: an address of this
+wallet, a mailbox at the directory, its keys) → the host shows `uri` →
+`payjoin_receive_step`, repeated, one poll each → the sender's
+**Original** (an ordinary, signed payment of the link) arrives and is
+checked → `request_ready` → `payjoin_receive_finish` checks the stored
+proposal again, signs this wallet's coin and posts the proposal →
+`proposal_sent` → the sender broadcasts the payjoin, and the next step
+after a sync records `completed`. The sender's Original stays the
+fallback: whatever goes wrong, `payjoin_receive_fallback` broadcasts it
+and the payment arrives without payjoin (`paid_original`); a sender also
+broadcasts it by itself when no proposal comes.
+
+Only a single-signature software wallet receives this way: the engine
+signs the coin it adds by itself, in `payjoin_receive_finish`, with no
+further confirmation, so a host may call it as soon as a session is
+`request_ready` (the app asks the user once, when the link is made).
+Hardware, multisig (even with every key on this device) and policy
+wallets are refused with `PAYJOIN_UNSUPPORTED_WALLET`.
+
+The coin added is one coin of this wallet that is confirmed, a native
+segwit single-key output (P2WPKH) above dust (546 sat), and neither frozen
+nor held by another payjoin session; among them the payjoin crate's
+privacy-preserving selection picks one, else the first. With no such coin
+the link is still made (`can_contribute: false`), and the proposal is the
+Original itself: the payment arrives as an ordinary one.
+
+| Tag | When |
+|---|---|
+| `PAYJOIN_UNSUPPORTED_WALLET` | `payjoin_receive_start` on a hardware, multisig or policy wallet. |
+| `PAYJOIN_UNREACHABLE` | `payjoin_receive_start`: no relay could fetch the directory's keys (every relay was tried once). Try again later. |
+| `PAYJOIN_AMOUNT` | A zero or negative `amount_sats`. |
+| `PAYJOIN_NOT_FOUND` | No receive session of this wallet has that id. |
+| `PAYJOIN_STATE` | The session's state does not allow the call (see the table below), or the stored proposal no longer passes the checks before signing. |
+| `PAYJOIN_BUSY` | A round of this session is still running. |
+| `PAYJOIN_NO_RELAY` | No OHTTP relay is configured outside the directory's own domain. |
+
+**PayjoinReceiveSession** (`PayjoinReceiveSessionDto`): `id: string`,
+`state: string`, `address: string` (what the link pays), `amount_sats:
+int?`, `label: string?` (as put in the link), `uri: string` (the link to
+show; it carries the mailbox and its key: a host must not log it),
+`created_at: int`, `expires_at: int` (unix seconds; a link is good for
+24 hours, the payjoin crate's default), `endpoint: string` (the directory's origin),
+`can_contribute: bool` (a coin could be added: when the link was made,
+then whether one was added once the Original came), `original_txid:
+string?`, `received_sats: int?` (what the Original pays this wallet),
+`original: PayjoinOriginal?` (the Original's inputs, outputs and fee once
+it came; all inputs `is_mine: false`; when the session failed on it, the
+inputs' amounts and `fee_sats` are 0: unknown), `proposal:
+PayjoinReceiveProposal?`, `txid: string?` (what paid: the payjoin when
+`completed`, the Original when `paid_original`), `last_error: string?`,
+`reason: string?`, `reason_code: string?` (below).
+
+**PayjoinReceiveProposal**: `inputs: [PayjoinIo]` (the sender's, then
+this wallet's coin with `is_mine: true`), `outputs: [PayjoinIo]`,
+`fee_sats: int` (of the payjoin), `contributed: {outpoint, amount_sats:
+int}?` (the coin added; null when none could be), `receive_sats: int`
+(what the payjoin pays this wallet minus the coin it adds),
+`fee_contribution_sats: int` (`received_sats` minus `receive_sats`: what
+this wallet pays toward the fee for its coin).
+
+**The checks.** When the Original arrives, in the payjoin crate's order:
+it can be broadcast (this wallet is an interactive receiver: the user
+made the link and `payjoin_receive_fallback` broadcasts the Original, so
+the crate's broadcast check is assumed; the engine has no
+`testmempoolaccept` over Electrum), it spends no coin of this wallet, none
+of its coins was offered by an earlier Original to this wallet (the
+coins are remembered per wallet, also after a session is forgotten), and
+it pays this wallet. Then the coin is added and the fee set at the
+Original's fee rate: this wallet pays at most its coin's weight (272 wu)
+at that rate, and the sender's change pays the rest, up to what its
+Original offered. Then the wallet's own check, run again right before
+the signature: the proposal spends the Original's inputs and that coin,
+nothing else, and its outputs pay this wallet at least what the Original
+paid plus the whole coin, minus that capped share. `payjoin_receive_finish`
+also checks that the proposal is the one that was checked, and that the
+coin is still an unspent coin of this wallet worth the same, not frozen
+and not held by another session, before the key touches it; it signs
+that one input only.
+
+**Reason codes** (`reason_code`): the first cause stays, except
+`spent_elsewhere`, which replaces any.
+
+| Code | Cause | State |
+|---|---|---|
+| `expired` | The link expired before a sender paid it, or before the proposal left | `expired` |
+| `original_rejected` | The Original failed a check: malformed, spends a coin of this wallet, offers a coin an earlier Original offered, pays this wallet nothing | `failed` |
+| `proposal_failed` | The proposal could not be built (the sender's minimum fee rate, no coin could be added), or failed the checks before signing | `failed` |
+| `directory_error` | The directory answered an error the session cannot recover from | `failed` |
+| `original_seen` | The Original is in the wallet's history: it paid without the payjoin | `paid_original` |
+| `user` | `payjoin_receive_fallback` broadcast the Original | `paid_original` |
+| `spent_elsewhere` | Another transaction spent a coin of the Original (neither can confirm) or this wallet's added coin (the Original still can) | `failed` |
+
+| State | Meaning | `payjoin_receive_step` | `payjoin_receive_finish` | `payjoin_receive_fallback` | `payjoin_receive_forget` |
+|---|---|---|---|---|---|
+| `waiting` | The link is out; no Original yet | polls; an Original is checked at once | `PAYJOIN_STATE` | `PAYJOIN_STATE` | yes |
+| `request_ready` | The Original passed every check; the proposal waits for the signature (or its post did not get through) | no-op; posts a signed proposal whose post failed | checks, signs, posts → `proposal_sent` | broadcasts the Original | `PAYJOIN_STATE` until `expires_at` |
+| `proposal_sent` | The proposal waits at the directory for the sender | no-op | answers the session | broadcasts the Original | `PAYJOIN_STATE` until `expires_at` |
+| `completed` | The payjoin is in the wallet's history | no-op | answers the session | `PAYJOIN_STATE` | yes |
+| `paid_original` | The Original is in the history, or was broadcast | no-op | answers the session | answers its `txid` | yes |
+| `expired` | The link expired first | no-op | `PAYJOIN_STATE` | broadcasts the Original if one passed the checks | yes |
+| `failed` | See `reason_code` | no-op | `PAYJOIN_STATE` | broadcasts the Original if it passed the checks and its coins are unspent | yes |
+
+Before any of these, `payjoin_receive_step`, `_finish`, `_fallback` and
+`_forget` read the wallet's synced history for a session that holds an
+Original: the payjoin there records `completed`, the Original
+`paid_original`, another transaction spending one of their coins
+`failed` (`spent_elsewhere`). Past `expires_at`, a `waiting` or
+`request_ready` session becomes `expired` without a round. Nothing is
+broadcast by these checks. `payjoin_receive_list` reads the files only.
+
+**The coin held.** From `request_ready` until the session is
+`completed`, `paid_original`, `expired`, `failed` or forgotten, its added
+coin is reserved ([Reserved coins](#reserved-coins)): left out of every
+builder, refused when picked or named by a PSBT (`PAYJOIN_RESERVED`), and
+shown `reserved: true` by `list_utxos`. The session's own proposal may be
+signed.
+
+A completed payjoin, received or sent, is also recorded beside the
+sessions (`payjoins.txt`), so its `list_activity` row keeps `payjoin:
+true` after the session is forgotten. Sessions are kept per wallet and
+network (`<data root>/payjoin/<wallet id>/receive/<id>.json`) and removed
+with the wallet.
+
+### `payjoin_receive_start`
+
+**[payjoin]**, *opens*, *network*. Make a link: the wallet's last unused
+address (a new one when an open link already shows it), a mailbox at the
+directory (`Endpoints::payjoin_directory`: `TEMPLAR_PAYJOIN_DIRECTORY`,
+else `https://payjo.in`), and the directory's OHTTP keys, fetched with a
+GET tunnelled through an OHTTP relay (`CONNECT`): the directory never
+sees this device's address. Each relay is tried at most once, 10 s each,
+under the engine lock. The directory must be an `https://` URL (a relay
+cannot tunnel to a plain-HTTP one).
+
+| Param | Type | Req. | Notes |
+|---|---|---|---|
+| `wallet_id` | string | yes | |
+| `amount_sats` | int | no | put in the link; the sender may still pay another amount |
+| `label` | string | no | put in the link (BIP 21 `label`), trimmed and cut to 120 characters |
+
+Returns: **PayjoinReceiveSession** in state `waiting`. Errors:
+`PAYJOIN_UNSUPPORTED_WALLET`, `PAYJOIN_AMOUNT`, `PAYJOIN_UNREACHABLE`,
+`PAYJOIN_NO_RELAY`, `the payjoin directory must be an https:// URL: …`.
+
+### `payjoin_receive_step`
+
+**[payjoin]**, *opens*, *network*. One network round, then the session.
+`TemplarLib::call` sends it without holding the engine, like
+`payjoin_step` ([Threading](ARCHITECTURE.md#payjoin-rounds-and-the-lock)).
+A poll waits at most 45 s (a directory holds an empty poll up to 30 s),
+a post 30 s.
+
+| Param | Type | Req. |
+|---|---|---|
+| `wallet_id` | string | yes |
+| `id` | string | yes |
+
+- `waiting`: polls the mailbox. Nothing yet → `waiting`. The Original →
+  its checks, under the lock in the same call → `request_ready` or
+  `failed`. If the wallet was closed meanwhile, the Original is kept and
+  checked by the next step (`last_error` says so).
+- `request_ready` whose signed proposal was not posted: posts it.
+- Any other state: the session after the history check, nothing sent.
+
+A round that does not get through leaves the session as it was with
+`last_error`; the next round tries another relay.
+
+Returns: **PayjoinReceiveSession**. Errors: `PAYJOIN_NOT_FOUND`,
+`PAYJOIN_BUSY`, `PAYJOIN_NO_RELAY`.
+
+### `payjoin_receive_finish`
+
+**[payjoin]**, *opens*, *network*. Check the stored proposal again (see
+the checks above), sign this wallet's coin with the keys on this device,
+and post the proposal to the directory (under the engine lock, 30 s at
+most) → `proposal_sent`. A post that does not get through leaves
+`request_ready` with `last_error`, already signed: `payjoin_receive_finish`
+or `payjoin_receive_step` posts it again without signing again. On
+`proposal_sent`, `completed` and `paid_original` it answers the session.
+
+| Param | Type | Req. |
+|---|---|---|
+| `wallet_id` | string | yes |
+| `id` | string | yes |
+
+Returns: **PayjoinReceiveSession**. Errors: `PAYJOIN_STATE` (another
+state; or a check before signing failed: the session is then `failed`
+with `proposal_failed`), the frozen-coin error or `PAYJOIN_RESERVED` when
+the coin was frozen or held since (the session waits; unfrozen, finish
+goes on), `PAYJOIN_BUSY`, `PAYJOIN_NO_RELAY`, signing errors.
+
+### `payjoin_receive_fallback`
+
+**[payjoin]**, *opens*, *network*. Broadcast the sender's Original: the
+payment arrives without payjoin; the session becomes `paid_original`
+with `reason_code: "user"` unless it had a code. Allowed while the session
+holds an Original that passed the checks and no other transaction spent
+the sender's coins. Retry-safe; on `paid_original` it answers the same
+`txid` again.
+
+| Param | Type | Req. |
+|---|---|---|
+| `wallet_id` | string | yes |
+| `id` | string | yes |
+
+Returns: `{txid}`. Errors: `PAYJOIN_STATE` (`completed`; no Original
+that can be broadcast; a coin of the sender's spent elsewhere),
+`PAYJOIN_BUSY`, broadcast errors (state kept, `last_error` set).
+
+### `payjoin_receive_list`
+
+**[payjoin]**, *opens*. The wallet's receive sessions on the current
+network, newest first. Reads the files only: no history check, no
+network.
+
+| Param | Type | Req. |
+|---|---|---|
+| `wallet_id` | string | yes |
+
+Returns: `[PayjoinReceiveSession]`.
+
+### `payjoin_receive_forget`
+
+**[payjoin]**, *opens*. Delete a session's record and release its coin.
+Refused with `PAYJOIN_STATE` while the sender may still complete the
+payjoin (`request_ready` or `proposal_sent` before `expires_at`): end it
+with `payjoin_receive_fallback`, or wait. The coins its Original offered
+stay remembered against replays.
+
+| Param | Type | Req. |
+|---|---|---|
+| `wallet_id` | string | yes |
+| `id` | string | yes |
+
+Returns: `null`. Errors: `PAYJOIN_NOT_FOUND`, `PAYJOIN_STATE`,
+`PAYJOIN_BUSY`.
 
 ## PSBT (Bitcoin co-signing)
 

@@ -31,7 +31,7 @@ application state (the open wallet, the vault, the registry) goes in
 |---|---|
 | `src/lib.rs` | `TemplarLib` (the public facade), `METHODS` (every accepted method name), the mutex. |
 | `src/dispatch.rs` | `dispatch()` wraps every result in `{"ok": …}` / `{"err": "…"}`. `try_dispatch()` answers `version` first, then fails every other call with the startup error if there is one, then routes by name: it deserializes the parameters into a DTO, opens the wallet when the method needs it (`ensure_wallet_open`), applies the network and asset guards, and calls a handler. |
-| `src/handlers/` | The workflows, one module per area: `vault`, `registry`, `wallet_ops` (open, sync), `bitcoin` (dashboard, addresses, activity, UTXOs, sends, PSBT), `liquid` (network, sends, PSET, assets, the protocol methods), `hw` (USB devices, HWI, watch-only and hardware wallets), `backup`, `history`, `peg`, `swaps` (LiquiDEX), `cross_swaps` (BTC ↔ Liquid HTLC), `payjoin` (payjoin send sessions, over `templar_core::bitcoin::payjoin`), `holds` (the Bitcoin coins builders leave out and signers refuse: frozen, and reserved by open payjoin sessions). |
+| `src/handlers/` | The workflows, one module per area: `vault`, `registry`, `wallet_ops` (open, sync), `bitcoin` (dashboard, addresses, activity, UTXOs, sends, PSBT), `liquid` (network, sends, PSET, assets, the protocol methods), `hw` (USB devices, HWI, watch-only and hardware wallets), `backup`, `history`, `peg`, `swaps` (LiquiDEX), `cross_swaps` (BTC ↔ Liquid HTLC), `payjoin` (payjoin send sessions, over `templar_core::bitcoin::payjoin`), `payjoin_receive` (payjoin receive sessions, over `templar_core::bitcoin::payjoin_receive`), `holds` (the Bitcoin coins builders leave out and signers refuse: frozen, and reserved by open payjoin sessions). |
 | `src/state.rs` | `AppState`: everything one engine holds between calls. |
 | `src/types.rs` | Request and response DTOs shared with hosts. Some handler-local DTOs live in their handler module (`peg`, `swaps`, `cross_swaps`, `history`, `backup`). |
 | `src/contract_tests.rs` | Offline tests that drive `dispatch()` and assert the JSON keys hosts read. |
@@ -111,7 +111,7 @@ One `AppState` per engine, created by `TemplarLib::new()` or
 | `book_assets` | The active order book's asset registry (display names), loaded from `book_assets.json` when the book or the network changes (`handlers::asset_names`). |
 | `startup_error` | A fatal init condition: another process holds the data directory, or the registry cannot be read. Every call except `version` fails with it, so nothing can save over the data on disk. |
 | `verify_failures`, `verify_lockout_until` | The throttle on `verify_vault_passphrase`. |
-| `payjoin_inflight` | Payjoin sessions whose network round is running outside the lock (with `payjoin`). |
+| `payjoin_inflight` | Payjoin sessions, sent or received, whose network round is running outside the lock (with `payjoin`). |
 | `_instance_lock` | An exclusive advisory lock on `<data_dir>/app.lock`, held for the engine's lifetime. |
 
 Only one wallet is open at a time. Methods that take a `wallet_id` open it
@@ -136,12 +136,14 @@ built with `panic = "abort"` turns any panic into a process exit.
 
 ### Payjoin rounds and the lock
 
-`payjoin_step` is the one call that does not hold the lock while it waits
-on the network. A v2 round long-polls a payjoin directory, which holds an
-empty poll up to 30 s, and a host polls every few seconds while the user
-waits: inside the lock that would stop every other call (balance, history,
-another send) for the whole round. `TemplarLib::call` therefore routes it
-to `handlers::payjoin::step_unlocked`, which
+`payjoin_step` and `payjoin_receive_step` are the calls that do not hold
+the lock while they wait on the network. A v2 round long-polls a payjoin
+directory, which holds an empty poll up to 30 s, and a host polls every
+few seconds while the user waits (a receiver for as long as its link is
+out): inside the lock that would stop every other call (balance, history,
+another send) for the whole round. `TemplarLib::call` therefore routes
+them to `handlers::payjoin::step_unlocked` and
+`handlers::payjoin_receive::step_unlocked`, which
 
 1. under the lock: applies the startup-error gate, opens the wallet,
    refuses a session that already has a round running (`PAYJOIN_BUSY`),
@@ -153,18 +155,24 @@ to `handlers::payjoin::step_unlocked`, which
 3. under the lock again: clears the mark, reloads the session file and
    applies the answer, unless the file's revision changed meanwhile
    (`payjoin_fallback`, `payjoin_forget`, the wallet deleted), in which
-   case the answer is dropped. A received proposal is checked against the
-   wallet only if that wallet is still the open one; otherwise it is kept
-   and checked by the next `payjoin_step`.
+   case the answer is dropped. A received proposal (send) or Original
+   (receive) is checked against the wallet only if that wallet is still
+   the open one; otherwise it is kept and checked by the next step.
 
 Nothing in step 2 touches a `WalletManager`, `AppState` or a sled
 database, and no thread is spawned: the HTTP request runs on the host's
 calling thread, so CLAUDE.md §1's rule that only `TemplarLib::call`
 reaches a wallet, under the lock, still holds; what changes is that this
 call releases the lock between its two halves. A panic while sending
-clears the in-flight mark (a drop guard). The `dispatch` route of
-`payjoin_step`, used by the contract tests, runs the same three steps
-inside the lock.
+clears the in-flight mark (a drop guard). The `dispatch` routes of
+both, used by the contract tests, run the same three steps inside the
+lock.
+
+The other receive calls that reach the network hold the lock, bounded:
+`payjoin_receive_start` fetches the directory's keys (10 s per relay,
+each relay at most once) and `payjoin_receive_finish` posts the signed
+proposal (30 s), so the signature and its post happen in one call with
+no other call in between.
 
 ## Coins no transaction may spend
 
@@ -175,10 +183,11 @@ screens (`handlers::holds::BtcHolds` on Bitcoin):
   (`WalletEntry.frozen`, CLAUDE.md §5) and changed only by
   `set_utxos_frozen`.
 - **Reserved** coins (with `payjoin`): the inputs of the Original of every
-  payjoin session that is neither `completed` nor `fallback` nor
-  forgotten, read from the session files each time
-  (`handlers::payjoin::reservations`). Nothing stores them; they go away
-  when the session settles.
+  payjoin send session that is neither `completed` nor `fallback` nor
+  forgotten, and the coin a receive session adds while it is
+  `request_ready` or `proposal_sent`, read from the session files each
+  time (`handlers::payjoin::reservations`). Nothing stores them; they go
+  away when the session settles.
 
 Every Bitcoin builder gets both as the set BDK leaves out
 (`BtcHolds::left_out`); a hand-picked coin, a PSBT about to be signed or
@@ -187,7 +196,8 @@ are refused for a reserved coin with `PAYJOIN_RESERVED` and for a frozen
 one with the frozen error. A shortfall names what was left out
 (`BtcHolds::explain`). The session's own finish and fallback are exempt,
 and a `proposal_ready` proposal may be signed (not broadcast) through
-`sign_psbt` and `sign_psbt_hw`. A new Bitcoin spend or sign path takes
+`sign_psbt` and `sign_psbt_hw`, as a `request_ready` receive session's
+proposal is by `payjoin_receive_finish`, which takes `BtcHolds` too. A new Bitcoin spend or sign path takes
 `BtcHolds`, not `AppState::frozen_on` alone.
 
 ## Storage
@@ -214,6 +224,9 @@ Everything lives under the data directory. Which directory:
 | LWK cache directories | `Wollet` persistence per network and descriptor; a cache, rebuilt when inconsistent. | no |
 | `peg_orders.json`, `swap_offers.json`, `atomic_swaps.json` | Peg orders (addresses, txids, a peg-in's claim script and derivation index, signed transactions kept until they are seen on chain), the wallet's own LiquiDEX offers, HTLC swap records. | no keys (swap keys and the maker's preimage are re-derived from the seed when needed) |
 | `payjoin/<wallet id>/<session id>.json` (testnet), `bitcoin-regtest/payjoin/…` (regtest) | One payjoin send session each (with `payjoin`): the public session object, the signed Original (the fallback), the fee terms, the crate's sender state (v1: the sender; v2: its event log, with the HPKE reply key that decrypts the receiver's answer) and a revision number. Deleted with the wallet. | no wallet keys; the Original is a signed transaction |
+| `payjoin/<wallet id>/receive/<session id>.json` | One payjoin receive session each: the public session object (with the link), the crate's receiver event log (with the mailbox's HPKE secret key), the sender's signed Original once it passed the checks, the proposal as checked, a revision number. Deleted with the wallet. | no wallet keys; the mailbox key reads that link's messages |
+| `payjoin/<wallet id>/receive/seen_inputs.txt` | The coins received Originals offered (`txid:vout session-id`), kept to refuse a replay; outlives its sessions. | no |
+| `payjoin/<wallet id>/payjoins.txt` | Txids of completed payjoins, sent and received, for `list_activity`'s `payjoin` flag after a session is forgotten. | no |
 | `book_assets.json` | The asset registries of the order books this engine has read (ticker, name, precision per asset id), keyed by book origin and network, at most 16; re-checked like a fresh answer when loaded; regtest entries dropped with a lab reset. | no |
 | `hwi/`, `venv/` | An HWI binary or virtualenv a host installed (with `hardware`). | no |
 
@@ -427,6 +440,12 @@ Bitcoin chain view, claim-evidence checks), `LiquidChain::fed_peg` and
   profile names no relay. A round never uses a relay of the directory's
   own registrable domain, starts from a random relay per session, and
   moves to the next one after a round that did not get through.
+  Receiving, the link's directory comes from
+  `Endpoints::payjoin_directory`: `TEMPLAR_PAYJOIN_DIRECTORY` (an http(s)
+  URL; receive needs https) > `https://payjo.in`, never a test-server
+  profile. Its OHTTP keys are fetched once per link with a GET tunnelled
+  through a relay (`CONNECT`, `http::client_through`), so the directory
+  never sees this device's address.
 
 ## Features
 
@@ -434,7 +453,7 @@ Bitcoin chain view, claim-evidence checks), `LiquidChain::fed_peg` and
 |---|---|---|
 | `hardware` | on | No USB stack in the build (no hidapi, serialport, Ledger client, `lwk_jade`, CBOR dialect, and no libudev on Linux). The 14 USB methods stay in `METHODS` and answer `HW_UNSUPPORTED: …`; `hwi_status` answers `hardware_supported: false`. QR air-gap signing, watch-only wallets and `derive_liquid_descriptor` remain. |
 | `protocol` | on | No `templar_core::liquid::protocol`, and `get_protocol_escrow_xpub`, `protocol_check_pset`, `protocol_is_check_pset` are absent from `METHODS` and from dispatch. |
-| `payjoin` | on | No `payjoin` crate and no `templar_core::bitcoin::payjoin`; `parse_bitcoin_uri` and the seven `payjoin_*` methods are absent from `METHODS` and from dispatch. `list_activity` still has `payjoin` (always false), and `delete_wallet` still removes a wallet's session files. |
+| `payjoin` | on | No `payjoin` crate and no `templar_core::bitcoin::payjoin` or `payjoin_receive`; `parse_bitcoin_uri`, the seven `payjoin_*` send methods and the six `payjoin_receive_*` methods are absent from `METHODS` and from dispatch. `list_activity` still has `payjoin` (always false), and `delete_wallet` still removes a wallet's session files. |
 
 `templarlib`'s features forward to `templar-core`'s
 (`protocol = ["templar-core/protocol"]`, `hardware =
