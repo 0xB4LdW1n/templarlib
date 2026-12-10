@@ -218,6 +218,7 @@ Last run: 2026-12-10, payjoin-cli 1.0.0 as receiver, directory
 | Test | Crate | What it proves |
 |---|---|---|
 | `live_testlab_payjoin_v2_receive` | templarlib | the engine on both sides of a BIP 77 payjoin: two fresh wallets join the lab (B, the receiver, 0.001 BTC; A, the payer, 0.002); B makes a 50 000-sat link with `payjoin_receive_start` (its keys fetched through a relay) and must be able to add a coin; A pays it with `payjoin_start` and one `payjoin_step`; B's `payjoin_receive_step` reaches `request_ready` with a coin added, `payjoin_receive_finish` signs and posts (`proposal_sent`); A's steps reach `proposal_ready` and `payjoin_finish` broadcasts; after a block B holds 150 000 sats, B's session is `completed` with that txid, both wallets' `list_activity` rows have `payjoin: true`, and both sessions are forgotten |
+| `live_testlab_payjoin_v2_cancel_after_the_original_left` | templarlib | a payjoin send called off after its Original left the device: two fresh wallets join the lab (A, the payer, 0.002 BTC); B makes a 50 000-sat link; A starts paying it and posts its Original (`payjoin_step` → `waiting`; `payjoin_forget` refused with `PAYJOIN_ORIGINAL_EXPOSED`); B's `payjoin_receive_step` takes it (`request_ready`) and does not answer; A's `payjoin_cancel_preview` prices the void above the Original's fee and `payjoin_cancel` broadcasts it; B's `payjoin_receive_fallback` is refused by the node (the void outbids the Original) and B's session ends `failed` (`spent_elsewhere`); after a block A holds 0.002 BTC minus the void's fee, its session is `cancelled` with the void's txid (`payjoin_fallback` refused), B's fallback is refused again (the inputs are gone) and both sessions are forgotten |
 
 The receiver needs an `https://` directory: its OHTTP keys are fetched
 through a relay with `CONNECT`, which cannot tunnel to plain HTTP, so the
@@ -238,6 +239,19 @@ built-in relays, passed.
 TEMPLAR_LIVE_TESTLAB_URL=http://127.0.0.1:<scratch lab port> \
 cargo test -p templarlib live_testlab_payjoin_v2_receive -- --ignored --nocapture
 ```
+
+The cancel test, the same way:
+
+```bash
+TEMPLAR_LIVE_TESTLAB_URL=http://127.0.0.1:<scratch lab port> \
+cargo test -p templarlib live_testlab_payjoin_v2_cancel_after_the_original_left -- --ignored --nocapture
+```
+
+Last run: 2026-12-10, a scratch lab and `https://payjo.in`, passed; the
+lab's electrs answered B's Original with `sendrawtransaction RPC error
+-26: insufficient fee, rejecting replacement …, less fees than
+conflicting txs; 0.00000282 < 0.00000392` while the void was in the
+mempool, and `-25: bad-txns-inputs-missingorspent` once it was mined.
 
 ### Receiving from another sender
 

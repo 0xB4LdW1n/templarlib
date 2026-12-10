@@ -10306,5 +10306,100 @@ mod payjoin_send {
             assert_eq!(row["payjoin"], json!(true), "{row}");
             assert!(b.ok("payjoin_receive_forget", ids).is_null());
         }
+
+        /// A payjoin send called off after its Original left the device, on
+        /// a scratch lab's Bitcoin regtest: wallet B makes a link, takes the
+        /// Original (`payjoin_receive_step`) and does not answer; wallet A
+        /// (0.002 BTC) voids it (`payjoin_cancel_preview`, `payjoin_cancel`).
+        /// B then tries to send the Original as signed and the node refuses
+        /// it. After a block A holds its coins minus the void's fee and its
+        /// session is `cancelled`. See docs/guides/LIVE_TESTS.md.
+        #[test]
+        #[ignore = "needs a scratch Templar testlab and an https payjoin directory (TEMPLAR_LIVE_TESTLAB_URL)"]
+        fn live_testlab_payjoin_v2_cancel_after_the_original_left() {
+            let lab = std::env::var("TEMPLAR_LIVE_TESTLAB_URL")
+                .unwrap_or_else(|_| {
+                    panic!("TEMPLAR_LIVE_TESTLAB_URL is not set (docs/guides/LIVE_TESTS.md)")
+                })
+                .trim_end_matches('/')
+                .to_string();
+            let mine = || {
+                super::super::lab_post(
+                    &format!("{lab}/admin/api/mine"),
+                    json!({ "chain": "bitcoin", "blocks": 1 }),
+                );
+            };
+
+            let mut b = super::super::LabWallet::join(&lab, "Live payjoin receiver");
+            let mut a = super::super::LabWallet::join(&lab, "Live payjoin payer");
+            let addr = a.address("BTC");
+            super::super::lab_post(
+                &format!("{lab}/admin/api/send"),
+                json!({ "network": "bitcoin-regtest", "address": addr, "amount": "0.002" }),
+            );
+            mine();
+            a.wait_balance("BTC", "payer funded", |x| x == 200_000);
+
+            let link = b.ok("payjoin_receive_start", json!({ "amount_sats": 50_000 }));
+            let rids = json!({ "id": link["id"] });
+            let s = a.ok(
+                "payjoin_start",
+                json!({ "uri": link["uri"], "fee_rate": 2.0 }),
+            );
+            let sids = json!({ "id": s["id"] });
+            let waiting = a.ok("payjoin_step", sids.clone());
+            assert_eq!(waiting["state"], json!("waiting"), "{}", waiting["state"]);
+            assert_eq!(waiting["original_exposed"], json!(true));
+            // Exposed: forgetting it is refused, only a void calls it off.
+            assert!(a
+                .err("payjoin_forget", sids.clone())
+                .starts_with("PAYJOIN_ORIGINAL_EXPOSED"));
+            // The receiver now holds the signed Original.
+            let held = b.ok("payjoin_receive_step", rids.clone());
+            assert_eq!(held["state"], json!("request_ready"), "{}", held["state"]);
+
+            let preview = a.ok("payjoin_cancel_preview", sids.clone());
+            let fee = preview["fee_sats"].as_i64().unwrap();
+            assert!(fee > s["original_fee_sats"].as_i64().unwrap(), "{preview}");
+            assert_eq!(preview["amount_sats"], json!(200_000 - fee));
+            let done = a.ok("payjoin_cancel", sids.clone());
+            let txid = done["txid"].clone();
+            eprintln!("[live] void {txid} broadcast, fee {fee}");
+            // The Original cannot outbid the void: the node refuses it.
+            let refused = b.err("payjoin_receive_fallback", rids.clone());
+            eprintln!("[live] the receiver's Original was refused: {refused}");
+            mine();
+            a.wait_balance("BTC", "coins back", |x| x == 200_000 - fee);
+
+            let sessions = a.ok("payjoin_list", json!({}));
+            let session = sessions
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["id"] == s["id"])
+                .expect("the session");
+            assert_eq!(session["state"], json!("cancelled"), "{}", session["state"]);
+            assert_eq!(session["txid"], txid);
+            assert!(a
+                .err("payjoin_fallback", sids.clone())
+                .starts_with("PAYJOIN_STATE"));
+            assert!(a.ok("payjoin_forget", sids).is_null());
+            // The refusal ended the receiver's session: the void pays only
+            // the sender, so B's history never shows it.
+            let ended = b.ok("payjoin_receive_list", json!({}));
+            eprintln!(
+                "[live] receiver's session: {} {}",
+                ended[0]["state"], ended[0]["reason_code"]
+            );
+            assert_eq!(ended[0]["state"], json!("failed"));
+            assert_eq!(ended[0]["reason_code"], json!("spent_elsewhere"));
+            // With the void in a block the node says the inputs are gone.
+            let gone = b.err("payjoin_receive_fallback", rids.clone());
+            eprintln!("[live] after the block: {gone}");
+            assert!(!gone.starts_with("PAYJOIN_"), "{gone}");
+            let after = b.ok("payjoin_receive_list", json!({}));
+            assert_eq!(after[0]["state"], json!("failed"));
+            assert!(b.ok("payjoin_receive_forget", rids).is_null());
+        }
     }
 }
