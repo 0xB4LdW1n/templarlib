@@ -67,6 +67,31 @@ pub const ERR_PAYJOIN_RESERVED: &str = "PAYJOIN_RESERVED";
 /// any time: the session ends only by broadcasting a transaction.
 pub const ERR_PAYJOIN_ORIGINAL_EXPOSED: &str = "PAYJOIN_ORIGINAL_EXPOSED";
 
+// Why a session did not end as a payjoin: the session's `reason_code`,
+// matched by hosts (docs/API.md).
+
+/// The receiver's answer was not an acceptable proposal: malformed, or
+/// refused by the crate's BIP 78 checklist or the wallet's own checks.
+pub const REASON_PROPOSAL_REJECTED: &str = "proposal_rejected";
+/// The receiver or its directory answered with a protocol error, or its
+/// endpoint cannot be used.
+pub const REASON_RECEIVER_ERROR: &str = "receiver_error";
+/// The receiver closed the v2 session.
+pub const REASON_RECEIVER_CLOSED: &str = "receiver_closed";
+/// The receiver's v2 expiry passed before its proposal came.
+pub const REASON_EXPIRED: &str = "expired";
+/// The Original turned up in the wallet's history while the session was
+/// open: the receiver, or someone holding it, broadcast it.
+pub const REASON_ORIGINAL_SEEN: &str = "original_seen";
+/// Another transaction of this wallet spent a coin of the Original:
+/// neither the payjoin nor the Original can confirm.
+pub const REASON_SPENT_ELSEWHERE: &str = "spent_elsewhere";
+/// `payjoin_fallback` with `cause: "user"`: the user chose to send
+/// without payjoin.
+pub const REASON_USER: &str = "user";
+/// `payjoin_fallback` with `cause: "timeout"`: the host's wait ran out.
+pub const REASON_TIMEOUT: &str = "timeout";
+
 /// Whole-request bound of a BIP 78 POST: the receiver signs before it
 /// answers.
 pub const V1_TIMEOUT: Duration = Duration::from_secs(30);
@@ -591,8 +616,19 @@ pub enum StepOutcome {
     Proposal(Box<pjb::Psbt>),
     /// Try again later: nothing was recorded.
     Transient(String),
-    /// The session cannot go on; the Original stays broadcastable.
-    Fatal(String),
+    /// The session cannot go on; the Original stays broadcastable. The
+    /// code is [`REASON_RECEIVER_ERROR`] or [`REASON_PROPOSAL_REJECTED`].
+    Fatal(&'static str, String),
+}
+
+/// The reason code of a fatal answer the crate decoded: a malformed or
+/// invalid proposal is rejected; a BIP 78 error, well known or not, is the
+/// receiver's.
+fn fatal_code(error: Option<&payjoin::send::ResponseError>) -> &'static str {
+    match error {
+        Some(payjoin::send::ResponseError::Validation(_)) => REASON_PROPOSAL_REJECTED,
+        _ => REASON_RECEIVER_ERROR,
+    }
 }
 
 /// Reads `answer` (or the transport error) for the round `prepared`, and
@@ -623,15 +659,19 @@ pub fn process(
                 Ok(psbt) if (200..300).contains(&answer.status) => {
                     StepOutcome::Proposal(Box::new(psbt))
                 }
-                Ok(_) => {
-                    StepOutcome::Fatal(format!("the receiver answered HTTP {}", answer.status))
-                }
-                Err(e) => StepOutcome::Fatal(bounded(e)),
+                Ok(_) => StepOutcome::Fatal(
+                    REASON_RECEIVER_ERROR,
+                    format!("the receiver answered HTTP {}", answer.status),
+                ),
+                Err(e) => StepOutcome::Fatal(fatal_code(Some(&e)), bounded(e)),
             }
         }
         Pending::V2Post(sender, ctx) => {
             let Protocol::V2(events) = protocol else {
-                return StepOutcome::Fatal("the session is not a v2 session".into());
+                return StepOutcome::Fatal(
+                    REASON_RECEIVER_ERROR,
+                    "the session is not a v2 session".into(),
+                );
             };
             let body = match relay_body(answer) {
                 Ok(body) => body,
@@ -652,14 +692,17 @@ pub fn process(
                         StepOutcome::Transient(reason)
                     } else {
                         *events = log.into_events();
-                        StepOutcome::Fatal(reason)
+                        StepOutcome::Fatal(REASON_RECEIVER_ERROR, reason)
                     }
                 }
             }
         }
         Pending::V2Poll(sender, ctx) => {
             let Protocol::V2(events) = protocol else {
-                return StepOutcome::Fatal("the session is not a v2 session".into());
+                return StepOutcome::Fatal(
+                    REASON_RECEIVER_ERROR,
+                    "the session is not a v2 session".into(),
+                );
             };
             let body = match relay_body(answer) {
                 Ok(body) => body,
@@ -673,6 +716,7 @@ pub fn process(
                 }
                 Ok(OptionalTransitionOutcome::Stasis(_)) => StepOutcome::NothingYet,
                 Err(e) => {
+                    let code = fatal_code(e.api_error_ref());
                     let reason = bounded(
                         e.api_error_ref()
                             .map_or_else(|| e.to_string(), |a| a.to_string()),
@@ -681,7 +725,7 @@ pub fn process(
                         StepOutcome::Transient(reason)
                     } else {
                         *events = log.into_events();
-                        StepOutcome::Fatal(reason)
+                        StepOutcome::Fatal(code, reason)
                     }
                 }
             }

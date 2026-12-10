@@ -38,7 +38,8 @@ use crate::types::{
 };
 #[cfg(feature = "payjoin")]
 use crate::types::{
-    ParseBitcoinUriParams, PayjoinFinishParams, PayjoinIdParams, PayjoinStartParams,
+    ParseBitcoinUriParams, PayjoinFallbackParams, PayjoinFinishParams, PayjoinIdParams,
+    PayjoinStartParams,
 };
 #[cfg(feature = "protocol")]
 use crate::types::{ProtocolCheckParams, ProtocolIsCheckParams};
@@ -671,7 +672,7 @@ fn try_dispatch(state: &mut AppState, method: &str, params: &Value) -> Result<Va
 
         #[cfg(feature = "payjoin")]
         "payjoin_fallback" => {
-            let p: PayjoinIdParams =
+            let p: PayjoinFallbackParams =
                 serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
             ensure_wallet_open(state, &p.wallet_id)?;
             payjoin::fallback(state, &p)

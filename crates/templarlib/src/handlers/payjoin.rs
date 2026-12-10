@@ -40,7 +40,9 @@ use templar_core::bitcoin::payjoin::{
     self as pj, OriginalTerms, PrepareError, StepOutcome, ERR_PAYJOIN_AMOUNT, ERR_PAYJOIN_BUSY,
     ERR_PAYJOIN_INVALID_PSBT, ERR_PAYJOIN_INVALID_URI, ERR_PAYJOIN_NEEDS_SIGNED_PSBT,
     ERR_PAYJOIN_NOT_FOUND, ERR_PAYJOIN_NO_RELAY, ERR_PAYJOIN_ORIGINAL_EXPOSED,
-    ERR_PAYJOIN_RESERVED, ERR_PAYJOIN_STATE,
+    ERR_PAYJOIN_RESERVED, ERR_PAYJOIN_STATE, REASON_EXPIRED, REASON_ORIGINAL_SEEN,
+    REASON_PROPOSAL_REJECTED, REASON_RECEIVER_CLOSED, REASON_RECEIVER_ERROR,
+    REASON_SPENT_ELSEWHERE, REASON_TIMEOUT, REASON_USER,
 };
 use templar_core::bitcoin::psbt::check_input_utxos;
 use templar_core::bitcoin::wallet::{refuse_frozen_inputs, reject_absurd_fee};
@@ -51,8 +53,9 @@ use crate::handlers::holds::BtcHolds;
 use crate::handlers::PAYJOIN_DIR;
 use crate::state::AppState;
 use crate::types::{
-    ParseBitcoinUriParams, PayjoinFinishParams, PayjoinIdParams, PayjoinIoDto, PayjoinProposalDto,
-    PayjoinRelaysDto, PayjoinSessionDto, PayjoinStartParams, PayjoinUriDto, PaymentUriDto,
+    FallbackCause, ParseBitcoinUriParams, PayjoinFallbackParams, PayjoinFinishParams,
+    PayjoinIdParams, PayjoinIoDto, PayjoinProposalDto, PayjoinRelaysDto, PayjoinSessionDto,
+    PayjoinStartParams, PayjoinUriDto, PaymentUriDto,
 };
 
 const CREATED: &str = "created";
@@ -632,6 +635,7 @@ pub fn start(state: &AppState, p: &PayjoinStartParams) -> Result<PayjoinSessionD
         txid: None,
         last_error: None,
         reason: None,
+        reason_code: None,
         original_exposed: false,
         fee_allowance_sats: started.offered_contribution_sats as i64,
     };
@@ -750,13 +754,20 @@ fn reconcile(btc: &WalletManager, path: &Path, file: &mut SessionFile) -> Result
     match &found {
         OnChain::Unseen => {}
         OnChain::Original => {
+            set_cause(
+                &mut file.session,
+                REASON_ORIGINAL_SEEN,
+                "the Original is in the wallet's history: the receiver, or someone holding it, \
+                 broadcast it"
+                    .into(),
+            );
             settle(path, file, FALLBACK, file.session.original_txid.clone())?;
         }
         OnChain::Payjoin(txid) => settle(path, file, COMPLETED, txid.clone())?,
         OnChain::Elsewhere { coin, txid } => {
             let why = spent_elsewhere(coin, txid);
             if file.session.state != FAILED || file.session.reason.as_deref() != Some(&why) {
-                close(path, file, FAILED, &why)?;
+                close(path, file, FAILED, REASON_SPENT_ELSEWHERE, &why)?;
             }
         }
     }
@@ -835,7 +846,7 @@ pub(crate) fn begin_step(state: &mut AppState, p: &PayjoinIdParams) -> Result<Be
     let expires_at = file.session.expires_at.map(|t| t.max(0) as u64);
     if expires_at.is_some_and(|t| now >= t) {
         // Past the receiver's expiry nothing is sent: it no longer listens.
-        close(&path, &mut file, EXPIRED, EXPIRED_REASON)?;
+        close(&path, &mut file, EXPIRED, REASON_EXPIRED, EXPIRED_REASON)?;
         return Ok(Begin::Done(file.session));
     }
     let relay = match &file.protocol {
@@ -864,24 +875,47 @@ pub(crate) fn begin_step(state: &mut AppState, p: &PayjoinIdParams) -> Result<Be
             }))
         }
         Err(PrepareError::Expired) => {
-            close(&path, &mut file, EXPIRED, EXPIRED_REASON)?;
+            close(&path, &mut file, EXPIRED, REASON_EXPIRED, EXPIRED_REASON)?;
             Ok(Begin::Done(file.session))
         }
         Err(PrepareError::Closed) => {
-            close(&path, &mut file, FAILED, "the receiver closed the session")?;
+            close(
+                &path,
+                &mut file,
+                FAILED,
+                REASON_RECEIVER_CLOSED,
+                "the receiver closed the session",
+            )?;
             Ok(Begin::Done(file.session))
         }
         Err(PrepareError::Invalid(why)) if why.starts_with(ERR_PAYJOIN_NO_RELAY) => Err(why),
         Err(PrepareError::Invalid(why)) => {
-            close(&path, &mut file, FAILED, &why)?;
+            close(&path, &mut file, FAILED, REASON_RECEIVER_ERROR, &why)?;
             Ok(Begin::Done(file.session))
         }
     }
 }
 
-fn close(path: &Path, file: &mut SessionFile, state: &str, reason: &str) -> Result<(), String> {
+/// Records why the session does not end as a payjoin: `reason_code` and
+/// `reason` together. The first cause stays (an engine-determined one
+/// before a host's), except `spent_elsewhere`, which replaces any: the
+/// session can then only be forgotten.
+fn set_cause(session: &mut PayjoinSessionDto, code: &str, reason: String) {
+    if session.reason_code.is_none() || code == REASON_SPENT_ELSEWHERE {
+        session.reason_code = Some(code.into());
+        session.reason = Some(reason);
+    }
+}
+
+fn close(
+    path: &Path,
+    file: &mut SessionFile,
+    state: &str,
+    code: &str,
+    reason: &str,
+) -> Result<(), String> {
     file.session.state = state.into();
-    file.session.reason = Some(reason.into());
+    set_cause(&mut file.session, code, reason.into());
     file.session.last_error = None;
     save(path, file)?;
     eprintln!("[payjoin] session {} {state}", file.session.id);
@@ -910,8 +944,8 @@ pub(crate) fn finish_round(
             file.session.last_error = Some(why);
             file.relay_cursor = file.relay_cursor.wrapping_add(1);
         }
-        StepOutcome::Fatal(why) => {
-            return close(&round.path, &mut file, FAILED, &why).map(|_| file.session);
+        StepOutcome::Fatal(code, why) => {
+            return close(&round.path, &mut file, FAILED, code, &why).map(|_| file.session);
         }
         StepOutcome::Proposal(psbt) => {
             file.received_proposal = Some(psbt.to_string());
@@ -948,7 +982,7 @@ fn judge_received(state: &AppState, path: &Path, file: &mut SessionFile) -> Resu
             eprintln!("[payjoin] session {} {PROPOSAL_READY}", file.session.id);
             Ok(())
         }
-        Err(why) => close(path, file, FAILED, &why),
+        Err(why) => close(path, file, FAILED, REASON_PROPOSAL_REJECTED, &why),
     }
 }
 
@@ -1202,7 +1236,7 @@ pub fn finish(state: &AppState, p: &PayjoinFinishParams) -> Result<Value, String
     Ok(serde_json::json!({ "txid": txid }))
 }
 
-pub fn fallback(state: &AppState, p: &PayjoinIdParams) -> Result<Value, String> {
+pub fn fallback(state: &AppState, p: &PayjoinFallbackParams) -> Result<Value, String> {
     let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
     let path = session_path(state, &p.wallet_id, &p.id)?;
     let mut file = load(&path)?;
@@ -1229,6 +1263,19 @@ pub fn fallback(state: &AppState, p: &PayjoinIdParams) -> Result<Value, String> 
     refuse_frozen_inputs(&original, &state.frozen_on(CoinChain::Bitcoin))
         .map_err(|e| e.to_string())?;
     let txid = broadcast(state, btc, &path, &mut file, original.extract_tx())?;
+    match p.cause {
+        Some(FallbackCause::User) => set_cause(
+            &mut file.session,
+            REASON_USER,
+            "sent without payjoin at the user's request".into(),
+        ),
+        Some(FallbackCause::Timeout) => set_cause(
+            &mut file.session,
+            REASON_TIMEOUT,
+            "the receiver did not answer before the wait ran out".into(),
+        ),
+        None => {}
+    }
     settle(&path, &mut file, FALLBACK, txid.clone())?;
     Ok(serde_json::json!({ "txid": txid }))
 }

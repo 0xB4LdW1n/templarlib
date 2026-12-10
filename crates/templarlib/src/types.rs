@@ -1250,6 +1250,25 @@ pub struct PayjoinIdParams {
     pub id: String,
 }
 
+/// Why the host falls back to the Original (`payjoin_fallback`).
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FallbackCause {
+    /// The user chose to send without payjoin.
+    User,
+    /// The host's wait for the receiver ran out.
+    Timeout,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct PayjoinFallbackParams {
+    pub wallet_id: String,
+    pub id: String,
+    /// Recorded as the session's `reason_code` when it has none yet.
+    #[serde(default)]
+    pub cause: Option<FallbackCause>,
+}
+
 #[derive(Deserialize, Debug)]
 pub struct PayjoinFinishParams {
     pub wallet_id: String,
@@ -1314,8 +1333,12 @@ pub struct PayjoinSessionDto {
     pub txid: Option<String>,
     /// Why the last round did not get through (the session is unchanged).
     pub last_error: Option<String>,
-    /// Why the session failed or expired.
+    /// Why the session failed or expired, or did not end as a payjoin.
     pub reason: Option<String>,
+    /// The same as a stable code hosts match (docs/API.md): null while
+    /// there is no cause.
+    #[serde(default)]
+    pub reason_code: Option<String>,
     /// The Original has left this device (a round was sent): the receiver
     /// may broadcast it at any time, so the session can no longer be
     /// forgotten until it is `completed` or `fallback`.

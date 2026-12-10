@@ -6608,7 +6608,7 @@ mod payjoin_send {
     use super::*;
 
     /// The keys of a payjoin session object (docs/API.md).
-    const SESSION_KEYS: [&str; 18] = [
+    const SESSION_KEYS: [&str; 19] = [
         "id",
         "version",
         "state",
@@ -6625,6 +6625,7 @@ mod payjoin_send {
         "txid",
         "last_error",
         "reason",
+        "reason_code",
         "original_exposed",
         "fee_allowance_sats",
     ];
@@ -7271,7 +7272,7 @@ mod payjoin_send {
         let t = env.ok("payjoin_step", ids.clone());
         assert_eq!(t["state"], json!("created"));
         assert!(t["last_error"].as_str().unwrap().contains("refused"), "{t}");
-        assert!(t["reason"].is_null());
+        assert!(t["reason"].is_null() && t["reason_code"].is_null(), "{t}");
         assert_eq!(t["original_exposed"], json!(true));
         // Exposed: it can no longer be forgotten.
         let err = env.err("payjoin_forget", ids.clone());
@@ -7287,6 +7288,7 @@ mod payjoin_send {
         let f = env.ok("payjoin_step", ids.clone());
         assert_eq!(f["state"], json!("failed"), "{f}");
         assert!(f["reason"].is_string(), "{f}");
+        assert_eq!(f["reason_code"], json!("receiver_error"), "{f}");
         assert!(f["last_error"].is_null());
         let err = env.err("payjoin_finish", ids.clone());
         assert!(err.starts_with("PAYJOIN_STATE: "), "{err}");
@@ -7294,13 +7296,17 @@ mod payjoin_send {
         assert!(err.starts_with("PAYJOIN_ORIGINAL_EXPOSED: "), "{err}");
 
         // The Original still goes out, once; a retry answers the same txid.
-        let fb = env.ok("payjoin_fallback", ids.clone());
+        // The host's cause does not replace the engine's.
+        let mut timeout = ids.clone();
+        timeout["cause"] = json!("timeout");
+        let fb = env.ok("payjoin_fallback", timeout);
         assert_eq!(fb["txid"], s["original_txid"]);
         let fb2 = env.ok("payjoin_fallback", ids.clone());
         assert_eq!(fb2["txid"], s["original_txid"]);
         assert_eq!(sent.lock().unwrap().len(), 1);
         let listed = env.ok("payjoin_list", json!({ "wallet_id": id }));
         assert_eq!(listed[0]["state"], json!("fallback"));
+        assert_eq!(listed[0]["reason_code"], json!("receiver_error"));
         // Settled: forgettable now.
         assert!(env.ok("payjoin_forget", ids).is_null());
     }
@@ -7351,6 +7357,79 @@ mod payjoin_send {
         assert!(sent.lock().unwrap().is_empty());
     }
 
+    // ── Reason codes ─────────────────────────────────────────────────────
+
+    #[test]
+    fn a_proposal_that_fails_a_check_is_rejected() {
+        // Not a proposal at all: the crate's checks refuse it.
+        let (mut env, id) = funded_env(&[100_000]);
+        let payee = Payee::new();
+        env.state.payjoin_transport = Some(Arc::new(|_: &HttpRequest| {
+            Ok(HttpAnswer {
+                status: 200,
+                body: b"certainly not a PSBT".to_vec(),
+            })
+        }));
+        let s = start_v1(&mut env, &id, &payee);
+        let f = env.ok("payjoin_step", json!({ "wallet_id": id, "id": s["id"] }));
+        assert_eq!(f["state"], json!("failed"), "{f}");
+        assert_eq!(f["reason_code"], json!("proposal_rejected"), "{f}");
+
+        // A real proposal the wallet's own checks refuse: the coin it
+        // would sign was frozen meanwhile.
+        let (mut env, id) = funded_env(&[100_000]);
+        let payee = Arc::new(Payee::new());
+        serve_v1(&mut env, payee.clone());
+        let s = start_v1(&mut env, &id, &payee);
+        let coin = original_of(&env, &id, &s).unsigned_tx.input[0]
+            .previous_output
+            .to_string();
+        env.ok(
+            "set_utxos_frozen",
+            json!({ "wallet_id": id, "chain": "BTC", "outpoints": [coin], "frozen": true }),
+        );
+        let f = env.ok("payjoin_step", json!({ "wallet_id": id, "id": s["id"] }));
+        assert_eq!(f["state"], json!("failed"), "{f}");
+        assert_eq!(f["reason_code"], json!("proposal_rejected"), "{f}");
+        assert!(f["reason"].as_str().unwrap().contains("frozen"), "{f}");
+    }
+
+    #[test]
+    fn a_fallback_records_the_hosts_cause_when_there_is_none() {
+        for cause in ["user", "timeout"] {
+            let (mut env, id) = funded_env(&[100_000]);
+            let payee = Payee::new();
+            let sent = capture_broadcasts(&mut env);
+            let s = start_v1(&mut env, &id, &payee);
+            assert!(s["reason_code"].is_null(), "{s}");
+            let ids = json!({ "wallet_id": id, "id": s["id"] });
+            for bad in [json!("later"), json!("USER"), json!(1)] {
+                let mut p = ids.clone();
+                p["cause"] = bad;
+                env.err("payjoin_fallback", p);
+            }
+            assert!(sent.lock().unwrap().is_empty(), "refused before anything");
+            let mut p = ids.clone();
+            p["cause"] = json!(cause);
+            env.ok("payjoin_fallback", p);
+            let listed = env.ok("payjoin_list", json!({ "wallet_id": id }));
+            assert_eq!(listed[0]["state"], json!("fallback"));
+            assert_eq!(listed[0]["reason_code"], json!(cause));
+            assert!(listed[0]["reason"].is_string());
+        }
+        // No cause, nothing recorded; null is the same as absent.
+        let (mut env, id) = funded_env(&[100_000]);
+        let payee = Payee::new();
+        capture_broadcasts(&mut env);
+        let s = start_v1(&mut env, &id, &payee);
+        env.ok(
+            "payjoin_fallback",
+            json!({ "wallet_id": id, "id": s["id"], "cause": null }),
+        );
+        let listed = env.ok("payjoin_list", json!({ "wallet_id": id }));
+        assert!(listed[0]["reason_code"].is_null() && listed[0]["reason"].is_null());
+    }
+
     // ── What the history already shows ───────────────────────────────────
 
     #[test]
@@ -7363,12 +7442,15 @@ mod payjoin_send {
         let st = env.ok("payjoin_step", ids.clone());
         assert_eq!(st["state"], json!("fallback"), "{st}");
         assert_eq!(st["txid"], s["original_txid"]);
+        assert_eq!(st["reason_code"], json!("original_seen"), "{st}");
+        assert!(st["reason"].is_string(), "{st}");
         let err = env.err("payjoin_finish", ids.clone());
         assert!(err.starts_with("PAYJOIN_STATE: "), "{err}");
-        assert_eq!(
-            env.ok("payjoin_fallback", ids.clone())["txid"],
-            s["original_txid"]
-        );
+        let mut user = ids.clone();
+        user["cause"] = json!("user");
+        assert_eq!(env.ok("payjoin_fallback", user)["txid"], s["original_txid"]);
+        let listed = env.ok("payjoin_list", json!({ "wallet_id": id }));
+        assert_eq!(listed[0]["reason_code"], json!("original_seen"));
         assert!(sent.lock().unwrap().is_empty(), "nothing broadcast");
         // Settled: its coins are free, and it can be forgotten.
         let utxos = env.ok("list_utxos", json!({ "wallet_id": id, "chain": "BTC" }));
@@ -7397,6 +7479,8 @@ mod payjoin_send {
         record(&env, &original_of(&env, &id, &s).extract_tx());
         let st = env.ok("payjoin_step", ids);
         assert_eq!(st["state"], json!("fallback"), "{st}");
+        // Why it went out without payjoin: the receiver's error, first.
+        assert_eq!(st["reason_code"], json!("receiver_error"), "{st}");
     }
 
     #[test]
@@ -7485,6 +7569,7 @@ mod payjoin_send {
             reason.contains(&txid) && reason.contains(&coin.to_string()),
             "{reason}"
         );
+        assert_eq!(st["reason_code"], json!("spent_elsewhere"), "{st}");
         for method in ["payjoin_finish", "payjoin_fallback"] {
             let err = env.err(method, ids.clone());
             assert!(
@@ -7790,6 +7875,7 @@ mod payjoin_send {
         let e = env.ok("payjoin_step", ids.clone());
         assert_eq!(e["state"], json!("expired"), "{e}");
         assert!(e["reason"].as_str().unwrap().contains("expired"), "{e}");
+        assert_eq!(e["reason_code"], json!("expired"), "{e}");
         // Posted before it expired: only a broadcast ends it.
         let err = env.err("payjoin_forget", ids.clone());
         assert!(err.starts_with("PAYJOIN_ORIGINAL_EXPOSED: "), "{err}");

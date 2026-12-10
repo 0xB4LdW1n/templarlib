@@ -54,6 +54,13 @@ with 0, any release may change the method contract.
   coin of the Original records `failed` and lets `payjoin_forget` remove
   the session, since neither can confirm. `WalletManager::spenders_of`
   in `templar-core`.
+- The session object gains `reason_code`, a stable code beside `reason`:
+  `proposal_rejected`, `receiver_error`, `receiver_closed`, `expired`,
+  `original_seen`, `spent_elsewhere`, `user`, `timeout` (the first cause
+  stays; `spent_elsewhere` replaces any). `payjoin_fallback` takes an
+  optional `cause` (`user` | `timeout`), recorded only when the engine set
+  no code. `templar-core`: the `REASON_*` constants; `StepOutcome::Fatal`
+  carries its code.
 - `templar-core`: `bitcoin::payjoin` (URI parsing, the v1/v2 sender
   rounds, `check_proposal`), `http::send_bytes`,
   `WalletManager::own_utxo` and `restore_own_psbt_data`;

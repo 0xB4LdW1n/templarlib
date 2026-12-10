@@ -1020,8 +1020,9 @@ shown), `original_txid: string`, `original_fee_sats: int`,
 (what was broadcast: the payjoin when `completed`, the Original when
 `fallback`), `last_error: string?` (why the last round or broadcast did
 not get through; the session is otherwise unchanged and the call can be
-repeated), `reason: string?` (why it `failed` or `expired`),
-`original_exposed: bool` (the Original has left this device; see
+repeated), `reason: string?` (why it `failed` or `expired`, or went out
+without payjoin; words, may change), `reason_code: string?` (the same as
+a stable code, below; null while there is none), `original_exposed: bool` (the Original has left this device; see
 `payjoin_forget`), `fee_allowance_sats: int` (the most the receiver may
 take from this wallet's change toward the fee of the input it adds, BIP 78
 `maxadditionalfeecontribution`; 0 without change; what
@@ -1034,6 +1035,26 @@ take from this wallet's change toward the fee of the input it adds, BIP 78
 that pay it back, i.e. the payment plus the fee share it pays).
 **PayjoinIo** is a **TxIo** with `is_mine: bool` (an input that is this
 wallet's coin, an output that pays this wallet).
+
+**Reason codes** (`reason_code`). Hosts match these; `reason` says the
+same in words. The first cause recorded stays, so a session that failed
+and then fell back keeps the failure's code; `spent_elsewhere` alone
+replaces an earlier one (the session can then only be forgotten).
+
+| Code | Set when | State |
+|---|---|---|
+| `proposal_rejected` | the receiver's answer was not an acceptable proposal: malformed, or refused by the crate's BIP 78 checklist or the wallet's own checks | `failed` |
+| `receiver_error` | the receiver or its directory answered with a protocol error (a BIP 78 error, well known or not; a refused post; a non-2xx v1 answer), or its endpoint cannot be used | `failed` |
+| `receiver_closed` | the receiver closed the v2 session | `failed` |
+| `expired` | the receiver's v2 expiry passed before its proposal came | `expired` |
+| `original_seen` | the Original turned up in the wallet's history while the session was open: the receiver, or someone holding it, broadcast it | `fallback` |
+| `spent_elsewhere` | another transaction of this wallet spent a coin of the Original | `failed` |
+| `user` | `payjoin_fallback` with `cause: "user"`, when no code was set before | `fallback` |
+| `timeout` | `payjoin_fallback` with `cause: "timeout"`, when no code was set before | `fallback` |
+
+A round that does not get through sets `last_error`, never a code. A
+`completed` session has no code; a `fallback` without one went out by
+`payjoin_fallback` without a `cause`.
 
 | State | Meaning | `step` | `finish` | `fallback` | `forget` |
 |---|---|---|---|---|---|
@@ -1251,12 +1272,14 @@ transaction counts as success, and when the wallet's history already has
 the Original (the receiver broadcast it) nothing is sent. On a `fallback`
 session it answers the same `txid` again.
 
-| Param | Type | Req. |
-|---|---|---|
-| `wallet_id` | string | yes |
-| `id` | string | yes |
+| Param | Type | Req. | Notes |
+|---|---|---|---|
+| `wallet_id` | string | yes | |
+| `id` | string | yes | |
+| `cause` | string | no | `"user"` (the user chose to send without payjoin) or `"timeout"` (the host's wait ran out); null = none. Anything else is refused before anything happens. Recorded as `reason_code` only when the session has none yet: an engine-determined code (`receiver_error`, `original_seen`, …) wins. |
 
-Returns: `{txid}`. Errors: `PAYJOIN_STATE` (`completed`, including a
+Returns: `{txid}`. Errors: an unknown `cause` (`unknown variant …`),
+`PAYJOIN_STATE` (`completed`, including a
 payjoin the history shows; or a coin of the Original spent by another
 transaction), a coin of the Original frozen since, broadcast errors
 (state kept, `last_error` set).
