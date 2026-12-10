@@ -1407,6 +1407,13 @@ pub struct PayjoinSessionDto {
     /// The Original's inputs, outputs and fee, from `payjoin_start` on.
     #[serde(default)]
     pub original: PayjoinOriginalDto,
+    /// The user asked to call the payment off: a cancellation built by
+    /// `payjoin_cancel_preview` is kept (signed or not) and the session is
+    /// not settled. False once it settles, whichever way. The engine still
+    /// allows `payjoin_fallback` and `payjoin_finish`; a host does not
+    /// call them by itself for such a session.
+    #[serde(default)]
+    pub cancel_pending: bool,
 }
 
 /// `payjoin_relays`: the OHTTP relays a v2 payjoin may use and the

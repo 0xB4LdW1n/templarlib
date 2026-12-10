@@ -85,6 +85,10 @@ with 0, any release may change the method contract.
   `completed`. `templar-core`: `WalletManager::create_void`,
   `CancelBuild`, `cancel_floor` (`create_rbf_cancel` now shares its
   builder), `REASON_CANCELLED`.
+- The send session object gains `cancel_pending: bool`: a cancellation
+  built by `payjoin_cancel_preview` is kept and the session is not
+  settled, so a host knows not to send it by itself after its wait; false
+  once the session settles any way. Nothing in the engine depends on it.
 - `templar-core`: `bitcoin::payjoin` (URI parsing, the v1/v2 sender
   rounds, `check_proposal`), `http::send_bytes`,
   `WalletManager::own_utxo` and `restore_own_psbt_data`;

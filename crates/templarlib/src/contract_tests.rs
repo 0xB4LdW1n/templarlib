@@ -6617,7 +6617,7 @@ mod payjoin_send {
     use super::*;
 
     /// The keys of a payjoin session object (docs/API.md).
-    const SESSION_KEYS: [&str; 20] = [
+    const SESSION_KEYS: [&str; 21] = [
         "id",
         "version",
         "state",
@@ -6638,6 +6638,7 @@ mod payjoin_send {
         "original_exposed",
         "fee_allowance_sats",
         "original",
+        "cancel_pending",
     ];
 
     /// The receiver's wallet: another BIP39 test vector.
@@ -9184,6 +9185,72 @@ mod payjoin_send {
         assert_eq!(done["txid"], json!(txs[0].txid().to_string()));
         let listed = env.ok("payjoin_list", json!({ "wallet_id": id }));
         assert_eq!(listed[0]["state"], json!("cancelled"));
+    }
+
+    /// `cancel_pending`: the user asked to call the payment off and has
+    /// not sent the cancellation; any settlement clears it, and nothing
+    /// in the engine depends on it.
+    #[test]
+    fn a_kept_cancellation_marks_the_session_until_it_settles() {
+        fn pending(env: &mut TestEnv, id: &str) -> Value {
+            let listed = env.ok("payjoin_list", json!({ "wallet_id": id }));
+            listed[0]["cancel_pending"].clone()
+        }
+
+        // Kept, then sent: cancelled.
+        let (mut env, id) = funded_env(&[100_000]);
+        let (s, _sent) = waiting_v2(&mut env, &id);
+        assert_eq!(s["cancel_pending"], json!(false), "{s}");
+        let ids = json!({ "wallet_id": id, "id": s["id"] });
+        preview(&mut env, &ids, None);
+        assert_eq!(pending(&mut env, &id), json!(true));
+        // A broadcast that did not get through keeps it, signed.
+        env.state.payjoin_broadcast = Some(Arc::new(|_: &bdk::bitcoin::Transaction| {
+            Err("electrum: timeout".into())
+        }));
+        env.err("payjoin_cancel", ids.clone());
+        assert_eq!(pending(&mut env, &id), json!(true));
+        capture_broadcasts(&mut env);
+        env.ok("payjoin_cancel", ids.clone());
+        assert_eq!(pending(&mut env, &id), json!(false));
+        let c = env.ok("payjoin_step", ids);
+        assert_eq!(c["state"], json!("cancelled"));
+        assert_eq!(c["cancel_pending"], json!(false), "{c}");
+
+        // Kept, then the Original sent after all: still allowed.
+        let (mut env, id) = funded_env(&[100_000]);
+        let (s, sent) = waiting_v2(&mut env, &id);
+        let ids = json!({ "wallet_id": id, "id": s["id"] });
+        preview(&mut env, &ids, None);
+        env.ok("payjoin_fallback", ids.clone());
+        assert_eq!(
+            sent.lock().unwrap()[0].txid().to_string(),
+            s["original_txid"]
+        );
+        assert_eq!(pending(&mut env, &id), json!(false));
+
+        // Kept, then the payjoin signed and sent: completed.
+        let (mut env, id) = funded_env(&[100_000]);
+        let (s, sent) = ready_v1(&mut env, &id);
+        let ids = json!({ "wallet_id": id, "id": s["id"] });
+        preview(&mut env, &ids, None);
+        assert_eq!(pending(&mut env, &id), json!(true));
+        let done = env.ok("payjoin_finish", ids.clone());
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        let listed = env.ok("payjoin_list", json!({ "wallet_id": id }));
+        assert_eq!(listed[0]["state"], json!("completed"));
+        assert_eq!(listed[0]["txid"], done["txid"]);
+        assert_eq!(listed[0]["cancel_pending"], json!(false));
+
+        // Kept, then the receiver broadcast the Original: fallback.
+        let (mut env, id) = funded_env(&[100_000]);
+        let (s, _sent) = waiting_v2(&mut env, &id);
+        let ids = json!({ "wallet_id": id, "id": s["id"] });
+        preview(&mut env, &ids, None);
+        record(&env, &original_of(&env, &id, &s).extract_tx());
+        let f = env.ok("payjoin_step", ids);
+        assert_eq!(f["state"], json!("fallback"), "{f}");
+        assert_eq!(f["cancel_pending"], json!(false), "{f}");
     }
 
     #[test]

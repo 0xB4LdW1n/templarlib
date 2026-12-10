@@ -230,12 +230,24 @@ fn load(path: &Path) -> Result<SessionFile, String> {
         }
         Err(e) => return Err(format!("Cannot read the payjoin session: {e}")),
     };
-    serde_json::from_str(&raw)
-        .map_err(|e| format!("The payjoin session file is corrupt ({e}); it was left untouched."))
+    let mut file: SessionFile = serde_json::from_str(&raw).map_err(|e| {
+        format!("The payjoin session file is corrupt ({e}); it was left untouched.")
+    })?;
+    file.derive();
+    Ok(file)
+}
+
+impl SessionFile {
+    /// Sets what the session object derives from the file:
+    /// `cancel_pending`, a kept cancellation of a session not settled.
+    fn derive(&mut self) {
+        self.session.cancel_pending = self.cancel.is_some() && !is_settled(&self.session.state);
+    }
 }
 
 fn save(path: &Path, file: &mut SessionFile) -> Result<(), String> {
     file.revision += 1;
+    file.derive();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {PAYJOIN_DIR}: {e}"))?;
     }
@@ -724,6 +736,7 @@ pub fn start(state: &AppState, p: &PayjoinStartParams) -> Result<PayjoinSessionD
             outputs,
             fee_sats: original_fee as i64,
         },
+        cancel_pending: false,
     };
     let mut file = SessionFile {
         format: FILE_FORMAT,

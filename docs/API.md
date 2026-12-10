@@ -1045,7 +1045,12 @@ a stable code, below; null while there is none), `original_exposed: bool` (the O
 take from this wallet's change toward the fee of the input it adds, BIP 78
 `maxadditionalfeecontribution`; 0 without change; what
 `preview_transaction` showed for the same build), `original:
-PayjoinOriginal` (always present).
+PayjoinOriginal` (always present), `cancel_pending: bool` (the user asked
+to call the payment off: a cancellation built by `payjoin_cancel_preview`
+is kept, signed or not, and the session is not settled; false once it
+settles, whichever way. The engine still allows `payjoin_fallback` and
+`payjoin_finish`; a host that sends sessions by itself after a wait does
+not send one with `cancel_pending: true`).
 
 **PayjoinOriginal**: the Original as this wallet signed it, in the
 proposal's shape, for the "as you signed it" side of the review:
@@ -1364,11 +1369,11 @@ to the floor: `fee_sats` and `fee_rate` say what it pays.
 | `id` | string | yes | |
 | `fee_rate` | f32 | no | sat/vB; absent = `min_fee_rate` |
 
-A new preview replaces the kept one. Once `payjoin_cancel` has signed
-one (its broadcast failed, or its answer was lost), a preview without
-`fee_rate` answers that one as is (`signed: true`); with `fee_rate`, the
-new build must also replace the signed one, by the same rule measured
-against it.
+The session then answers `cancel_pending: true` until it settles. A new
+preview replaces the kept one. Once `payjoin_cancel` has signed one (its
+broadcast failed, or its answer was lost), a preview without `fee_rate`
+answers that one as is (`signed: true`); with `fee_rate`, the new build
+must also replace the signed one, by the same rule measured against it.
 
 Returns: **PayjoinCancelPreview** `{fee_sats: int, fee_rate: f64
 (fee_sats ÷ vsize), min_fee_rate: f64 (the least fee_rate accepted, the
