@@ -30,8 +30,11 @@ name = "embed"
 path = "../../examples/embed.rs"
 
 [features]
-default = ["hardware", "protocol"]
+default = ["hardware", "protocol", "payjoin"]
 # The Templar Protocol connector methods: `get_protocol_escrow_xpub`,
 # `protocol_check_pset`, `protocol_is_check_pset` (docs/CONNECTOR.md).
 protocol = ["templar-core/protocol"]
+# Payjoin send: `parse_bitcoin_uri` and the `payjoin_*` session methods
+# (docs/API.md).
+payjoin = ["templar-core/payjoin"]
 hardware = ["templar-core/hardware"]

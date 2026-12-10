@@ -83,16 +83,25 @@ tungstenite  = { version = "0.30", default-features = false, features = ["handsh
 rustls       = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
 rand            = "0.8"
+# Payjoin send (BIP 78 v1, BIP 77 v2): URI parsing, the sender state
+# machines, OHTTP/HPKE encapsulation and the proposal checklist. `io` stays
+# off: the HTTP round goes through this crate's own blocking client
+# (`http.rs`), so no async runtime enters the engine. Its rust-bitcoin 0.32
+# meets BDK's 0.30 only as base64 PSBTs and consensus bytes.
+payjoin = { version = "1.3.0", default-features = false, features = ["v1", "v2"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"
 
 [features]
-default = ["hardware", "protocol"]
+default = ["hardware", "protocol", "payjoin"]
 # The wallet side of Templar Protocol (docs/CONNECTOR.md): the escrow account
 # key and the proof-of-key check PSET, in `liquid::protocol`. Pure Rust, no
 # extra dependencies; a host that never talks to the protocol can leave it out.
 protocol = []
+# Payjoin send (`bitcoin::payjoin`): BIP 78 / BIP 77 sessions over the
+# blocking HTTP client. A host that never pays a payjoin URI can leave it out.
+payjoin = ["dep:payjoin"]
 # USB hardware wallets: Ledger and the other HID signers (hidapi), Jade over
 # serial (serialport, lwk_jade), Ledger's Bitcoin-app client and the CBOR
 # dialect. None of it runs on stock Android — that build uses
