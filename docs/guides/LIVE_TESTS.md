@@ -394,6 +394,6 @@ test wallet's; never use a phrase that holds anything.
 
 | Test | Crate | Needs | Run |
 |---|---|---|---|
-| `debug_watch_only_scan` | templar-core | Bitcoin testnet Electrum (`TEMPLAR_ELECTRUM_URL` or the default server) | `cargo test -p templar-core debug_watch_only_scan -- --ignored --nocapture`: prints each UTXO's keychain and index for a fixed testnet xpub; a debugging probe, it asserts nothing about your setup |
+| `debug_watch_only_scan` | templar-core | Bitcoin testnet Electrum (`TEMPLAR_ELECTRUM_URL` or the first default server) | `cargo test -p templar-core debug_watch_only_scan -- --ignored --nocapture`: prints each UTXO's keychain and index for a fixed testnet xpub; a debugging probe, it asserts nothing about your setup |
 | `print_escrow_fixture` | templar-core | nothing | `cargo test -p templar-core print_escrow_fixture -- --ignored --nocapture`: prints the escrow PSET fixture the contract tests pin; regenerate it only when the escrow shape changes on purpose |
 | `measure_current_kdf_cost` | templar-core | time | `cargo test -p templar-core measure_current_kdf_cost -- --ignored --nocapture`: prints what one Argon2id derivation with the production parameters costs on this machine (dev builds compile Argon2 optimised, so no `--release` is needed) |

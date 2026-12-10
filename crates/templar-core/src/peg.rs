@@ -158,16 +158,32 @@ pub struct BitcoinChainView {
 }
 
 impl BitcoinChainView {
-    /// Connects to `backend`'s Electrum server and checks it is on the
+    /// Connects to the first of `backend`'s Electrum servers
+    /// ([`crate::BitcoinBackend::electrum_urls`]) that answers and is on the
     /// backend's chain (its block 0 is that network's genesis,
-    /// [`crate::bitcoin::wallet::require_genesis`]). TLS certificates are
-    /// validated against the host.
+    /// [`crate::bitcoin::wallet::require_genesis`]); when none is, the first
+    /// server's error. TLS certificates are validated against the host.
     pub fn connect(backend: &crate::BitcoinBackend) -> Result<Self, TemplarError> {
-        let view = Self::connect_with(&backend.electrum_url, ELECTRUM_BUDGET)?;
-        let got = view.block_hash_at(0)?.to_string();
-        crate::bitcoin::wallet::require_genesis(backend.network, &got)
-            .map_err(|e| chain_err("Bitcoin Electrum", e))?;
-        Ok(view)
+        let mut first_err = None;
+        for (n, url) in backend.electrum_urls().enumerate() {
+            let view = Self::connect_with(url, ELECTRUM_BUDGET).and_then(|view| {
+                let got = view.block_hash_at(0)?.to_string();
+                crate::bitcoin::wallet::require_genesis(backend.network, &got)
+                    .map_err(|e| chain_err("Bitcoin Electrum", e))?;
+                Ok(view)
+            });
+            match view {
+                Ok(view) => return Ok(view),
+                Err(e) => {
+                    eprintln!(
+                        "[bitcoin] Electrum server {} unusable, trying the next: {e}",
+                        n + 1
+                    );
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        Err(first_err.expect("a backend has at least one server"))
     }
 
     /// [`Self::connect`] with explicit budgets (tests use short ones).

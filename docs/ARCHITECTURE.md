@@ -261,9 +261,12 @@ hand) > **default**.
 - Bitcoin (`Endpoints::bitcoin_backend`): testnet through Electrum, except
   beside a lab's Liquid regtest whose `bitcoin_network` is `regtest`:
   Bitcoin regtest through the lab's Electrum, with its BDK databases under
-  `<data_dir>/bitcoin-regtest/`. `TEMPLAR_ELECTRUM_URL` overrides the server
-  of either. Keys, descriptors, coin selection and signing are the same on
-  both.
+  `<data_dir>/bitcoin-regtest/`. Testnet tries `ELECTRUM_URLS` in order
+  (`blackie.c3-soft.com`, then Blockstream's), moving on only when a server
+  does not answer or is not on testnet; a server that answers but lags or
+  cannot broadcast is kept. `TEMPLAR_ELECTRUM_URL` replaces the server of
+  either with one. Keys, descriptors, coin selection and signing are the
+  same on both.
 - Order book and HTLC coordination: the order book service
   (`services/orderbook` in templar-protocol): its routes `…/api/book`,
   `…/api/markets`, `POST …/api/offers` (publish), `…/api/atomic-swaps`

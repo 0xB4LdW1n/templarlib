@@ -121,9 +121,16 @@ pub fn cancel_floor(replaced_fee: u64, replaced_vsize: usize, vsize: usize) -> u
     by_increment.max(by_rate)
 }
 
-/// Electrum server for Bitcoin testnet (default; override with
-/// TEMPLAR_ELECTRUM_URL for outages or self-hosted servers).
-pub const ELECTRUM_URL: &str = "ssl://electrum.blockstream.info:60002";
+/// Electrum servers for Bitcoin testnet, in the order they are tried: the
+/// next one only when the one before does not answer or is not on testnet
+/// ([`electrum_for`]). Both have a certificate valid for their host, which
+/// the engine checks. `TEMPLAR_ELECTRUM_URL` replaces the list with one
+/// server. Blockstream's, the only one until 2026-12, came second when its
+/// node stopped broadcasting and following the chain.
+pub const ELECTRUM_URLS: [&str; 2] = [
+    "ssl://blackie.c3-soft.com:57006",
+    "ssl://electrum.blockstream.info:60002",
+];
 
 /// Environment override of the Bitcoin Electrum server.
 pub const ENV_ELECTRUM_URL: &str = "TEMPLAR_ELECTRUM_URL";
@@ -136,12 +143,6 @@ pub fn electrum_env_override() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// The configured Bitcoin testnet Electrum endpoint: env override or the
-/// default.
-fn electrum_endpoint() -> String {
-    electrum_env_override().unwrap_or_else(|| ELECTRUM_URL.to_string())
-}
-
 /// Which Bitcoin network a [`WalletManager`] runs on and the Electrum server
 /// it reaches it through. Testnet unless a Templar test server says the
 /// Liquid regtest it runs is pegged to a Bitcoin regtest (see
@@ -151,27 +152,49 @@ fn electrum_endpoint() -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BitcoinBackend {
     pub network: Network,
-    /// `ssl://host:port` or `tcp://host:port`.
+    /// `ssl://host:port` or `tcp://host:port`: the server tried first.
     pub electrum_url: String,
+    /// Servers tried, in order, when the one before does not answer.
+    pub electrum_fallbacks: Vec<String>,
 }
 
 impl BitcoinBackend {
-    /// Bitcoin testnet through the default Electrum server
-    /// (`TEMPLAR_ELECTRUM_URL` overrides it) — what every wallet ran on
-    /// before regtest existed.
+    /// Bitcoin testnet through [`ELECTRUM_URLS`], or through the one server
+    /// `TEMPLAR_ELECTRUM_URL` names — what every wallet ran on before
+    /// regtest existed.
     pub fn testnet_default() -> Self {
+        Self::testnet_with(electrum_env_override())
+    }
+
+    /// [`Self::testnet_default`] with the environment's server given.
+    fn testnet_with(env: Option<String>) -> Self {
+        let (first, rest) = match env {
+            Some(url) => (url, Vec::new()),
+            None => (
+                ELECTRUM_URLS[0].to_string(),
+                ELECTRUM_URLS[1..].iter().map(|u| u.to_string()).collect(),
+            ),
+        };
         Self {
             network: Network::Testnet,
-            electrum_url: electrum_endpoint(),
+            electrum_url: first,
+            electrum_fallbacks: rest,
         }
     }
 
-    /// Bitcoin regtest through `electrum_url`.
+    /// Bitcoin regtest through `electrum_url` alone.
     pub fn regtest(electrum_url: &str) -> Self {
         Self {
             network: Network::Regtest,
             electrum_url: electrum_url.to_string(),
+            electrum_fallbacks: Vec::new(),
         }
+    }
+
+    /// Every server, in the order they are tried.
+    pub fn electrum_urls(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.electrum_url.as_str())
+            .chain(self.electrum_fallbacks.iter().map(String::as_str))
     }
 
     /// `bitcoin-testnet` | `bitcoin-regtest`.
@@ -239,17 +262,38 @@ pub fn require_genesis(network: Network, got: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// An Electrum client for `backend`, after checking the server is on the
-/// backend's chain ([`require_genesis`]). Every sync, broadcast and lookup
-/// of a [`WalletManager`] goes through here.
+/// An Electrum client for `backend`: its first server that answers and is
+/// on the backend's chain ([`require_genesis`]), trying them in order
+/// ([`BitcoinBackend::electrum_urls`]). Every sync, broadcast and lookup of
+/// a [`WalletManager`] goes through here. When none qualifies, the first
+/// server's error is returned.
 fn electrum_for(backend: &BitcoinBackend) -> Result<ElectrumBlockchain, TemplarError> {
-    let chain = make_electrum_blockchain(&backend.electrum_url)?;
+    let mut first_err = None;
+    for (n, url) in backend.electrum_urls().enumerate() {
+        match electrum_at(url, backend.network) {
+            Ok(chain) => return Ok(chain),
+            Err(e) => {
+                eprintln!(
+                    "[bitcoin] Electrum server {} unusable, trying the next: {e}",
+                    n + 1
+                );
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    Err(first_err.expect("a backend has at least one server"))
+}
+
+/// An Electrum client for the server at `url`, once it shows `network`'s
+/// genesis.
+fn electrum_at(url: &str, network: Network) -> Result<ElectrumBlockchain, TemplarError> {
+    let chain = make_electrum_blockchain(url)?;
     let got = chain
         .block_header(0)
         .map_err(|e| BitcoinError::SyncFailed(format!("Electrum genesis check: {e}")))?
         .block_hash()
         .to_string();
-    require_genesis(backend.network, &got).map_err(BitcoinError::SyncFailed)?;
+    require_genesis(network, &got).map_err(BitcoinError::SyncFailed)?;
     Ok(chain)
 }
 
@@ -2124,6 +2168,44 @@ mod tests {
         assert!(err.contains("not on Bitcoin testnet"), "{err}");
     }
 
+    #[test]
+    fn testnet_tries_its_servers_in_order_unless_the_environment_names_one() {
+        let b = BitcoinBackend::testnet_with(None);
+        assert_eq!(b.electrum_urls().collect::<Vec<_>>(), ELECTRUM_URLS);
+        assert_eq!(b.electrum_url, "ssl://blackie.c3-soft.com:57006");
+        let b = BitcoinBackend::testnet_with(Some("ssl://own.example:50002".into()));
+        assert_eq!(
+            b.electrum_urls().collect::<Vec<_>>(),
+            ["ssl://own.example:50002"]
+        );
+        assert_eq!(
+            BitcoinBackend::regtest("tcp://lab:1")
+                .electrum_urls()
+                .count(),
+            1
+        );
+    }
+
+    /// A server that does not answer, or answers on another chain, hands
+    /// over to the next; with none left, the first one's error is told.
+    #[test]
+    fn the_next_server_takes_over_when_one_is_unusable() {
+        let regtest = mock_electrum(Network::Regtest);
+        let backend = BitcoinBackend {
+            network: Network::Regtest,
+            electrum_url: "tcp://127.0.0.1:1".into(),
+            electrum_fallbacks: vec![mock_electrum(Network::Testnet), regtest],
+        };
+        assert!(electrum_for(&backend).is_ok());
+        let dead = BitcoinBackend {
+            network: Network::Regtest,
+            electrum_url: mock_electrum(Network::Testnet),
+            electrum_fallbacks: vec!["tcp://127.0.0.1:1".into()],
+        };
+        let err = electrum_for(&dead).err().unwrap().to_string();
+        assert!(err.contains("not on Bitcoin regtest"), "{err}");
+    }
+
     // 12-word test vectors (BIP39 "abandon…about" and a second fixed phrase).
     const MN_A: &str =
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
@@ -2960,7 +3042,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let wm = WalletManager::from_descriptors(&dir, &recv, &change, "dbgscan").unwrap();
         let shallow = ElectrumBlockchain::from_config(&ElectrumBlockchainConfig {
-            url: electrum_endpoint(),
+            url: BitcoinBackend::testnet_default().electrum_url,
             socks5: None,
             retry: 3,
             timeout: Some(5),
