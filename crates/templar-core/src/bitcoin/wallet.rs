@@ -95,6 +95,32 @@ pub struct FeeBumpPlan {
     pub effective_fee_rate: f32,
 }
 
+/// A cancellation built by [`WalletManager::create_void`]: unsigned, with
+/// the fee it pays and the least it could have paid.
+#[derive(Debug, Clone)]
+pub struct CancelBuild {
+    pub psbt: PartiallySignedTransaction,
+    pub fee_sats: u64,
+    /// Its signed size as the wallet's descriptors predict it (from above).
+    pub vsize: usize,
+    /// The least fee that replaces the transaction it cancels
+    /// ([`cancel_floor`]).
+    pub min_fee_sats: u64,
+}
+
+/// The least fee of a cancellation of `vsize` vB replacing a transaction
+/// that paid `replaced_fee` for `replaced_vsize` vB (BIP 125): the replaced
+/// fee plus 1 sat/vB of the cancellation's own size (rule 4 at the default
+/// incremental relay fee), and a fee rate strictly above the replaced one
+/// (rule 6). The replaced transaction then cannot replace it back.
+pub fn cancel_floor(replaced_fee: u64, replaced_vsize: usize, vsize: usize) -> u64 {
+    let by_increment = replaced_fee.saturating_add(vsize as u64);
+    let by_rate = (u128::from(replaced_fee) * vsize as u128 / replaced_vsize.max(1) as u128)
+        .min(u128::from(u64::MAX - 1)) as u64
+        + 1;
+    by_increment.max(by_rate)
+}
+
 /// Electrum server for Bitcoin testnet (default; override with
 /// TEMPLAR_ELECTRUM_URL for outages or self-hosted servers).
 pub const ELECTRUM_URL: &str = "ssl://electrum.blockstream.info:60002";
@@ -1511,7 +1537,94 @@ impl WalletManager {
         let original = details
             .transaction
             .ok_or_else(|| BitcoinError::TxBuildFailed("Raw transaction unavailable".into()))?;
-        let inputs: Vec<_> = original.input.iter().map(|i| i.previous_output).collect();
+        let destination = self
+            .wallet
+            .get_internal_address(AddressIndex::LastUnused)
+            .map_err(|e| BitcoinError::TxBuildFailed(format!("Change address failed: {e}")))?
+            .script_pubkey();
+        let built = self.build_cancel(
+            &original,
+            old_fee,
+            caps.vsize,
+            Some(target_fee_rate),
+            destination,
+            frozen,
+        )?;
+        let actual_rate = built.fee_sats as f32 / built.vsize as f32;
+
+        Ok(FeeBumpPlan {
+            psbt: built.psbt,
+            method: "cancel",
+            old_fee_sats: old_fee,
+            old_fee_rate: old_rate,
+            old_vsize: caps.vsize,
+            new_fee_sats: built.fee_sats,
+            new_fee_rate: actual_rate,
+            new_vsize_est: built.vsize,
+            effective_fee_rate: actual_rate,
+        })
+    }
+
+    /// Builds the transaction that voids `replaced`: a signed transaction
+    /// spending coins of this wallet that may already be on the network but
+    /// is not in the wallet's history (a payjoin Original the receiver
+    /// holds). Every input of `replaced`, and nothing else, goes to one
+    /// unused internal address that `replaced` does not pay, at
+    /// `target_fee_rate` (absent: the least that replaces it), never below
+    /// [`cancel_floor`]. `replaced_fee` is what `replaced` pays. Refuses a
+    /// rate not above `replaced`'s, a frozen input, an input that is not a
+    /// coin of this wallet, and an absurd fee.
+    pub fn create_void(
+        &self,
+        replaced: &Transaction,
+        replaced_fee: u64,
+        target_fee_rate: Option<f32>,
+        frozen: &BTreeSet<String>,
+    ) -> Result<CancelBuild, TemplarError> {
+        let replaced_vsize = replaced.vsize();
+        if let Some(target) = target_fee_rate {
+            checked_fee_rate(target)?;
+            require_higher_fee_rate(target, replaced_fee as f32 / replaced_vsize.max(1) as f32)?;
+        }
+        let paid: BTreeSet<_> = replaced.output.iter().map(|o| &o.script_pubkey).collect();
+        let mut destination = self
+            .wallet
+            .get_internal_address(AddressIndex::LastUnused)
+            .map_err(|e| BitcoinError::TxBuildFailed(format!("Change address failed: {e}")))?
+            .script_pubkey();
+        if paid.contains(&destination) {
+            // The replaced transaction's own change: not in the history, so
+            // BDK still counts it unused.
+            destination = self
+                .wallet
+                .get_internal_address(AddressIndex::New)
+                .map_err(|e| BitcoinError::TxBuildFailed(format!("Change address failed: {e}")))?
+                .script_pubkey();
+        }
+        self.build_cancel(
+            replaced,
+            replaced_fee,
+            replaced_vsize,
+            target_fee_rate,
+            destination,
+            frozen,
+        )
+    }
+
+    /// A BIP-125 cancellation of `replaced` (which paid `replaced_fee` for
+    /// `replaced_vsize` vB): its inputs, all coins of this wallet and none
+    /// frozen, drained to `destination` at `target_fee_rate` (absent: the
+    /// replaced rate, raised to the floor), never below [`cancel_floor`].
+    fn build_cancel(
+        &self,
+        replaced: &Transaction,
+        replaced_fee: u64,
+        replaced_vsize: usize,
+        target_fee_rate: Option<f32>,
+        destination: bdk::bitcoin::ScriptBuf,
+        frozen: &BTreeSet<String>,
+    ) -> Result<CancelBuild, TemplarError> {
+        let inputs: Vec<_> = replaced.input.iter().map(|i| i.previous_output).collect();
         for outpoint in &inputs {
             let coin = self
                 .wallet
@@ -1537,43 +1650,40 @@ impl WalletManager {
         if let Some(op) = first_frozen(&input_names, frozen) {
             return Err(BitcoinError::FrozenCoin(op).into());
         }
-        let destination = self
-            .wallet
-            .get_internal_address(AddressIndex::LastUnused)
-            .map_err(|e| BitcoinError::TxBuildFailed(format!("Change address failed: {e}")))?
-            .script_pubkey();
 
         // First pass learns the signed vsize BDK prices. The final absolute
         // fee also satisfies the default 1 sat/vB incremental relay policy,
         // even when the cancellation is smaller than the original payment.
+        let first_rate = target_fee_rate
+            .unwrap_or(replaced_fee as f32 / replaced_vsize.max(1) as f32)
+            .max(MIN_FEE_RATE_SAT_VB);
         let (first, first_fee) = self.build_selected_drain(
             &inputs,
             destination.clone(),
-            Some(target_fee_rate),
+            Some(first_rate),
             None,
             frozen,
         )?;
-        let estimate = vsize_from_target(first_fee, target_fee_rate);
-        let incremental_floor = old_fee.saturating_add(estimate as u64);
-        let requested = ((target_fee_rate as f64) * estimate as f64).ceil() as u64;
-        let final_fee = requested.max(incremental_floor);
+        // The signed size from the descriptors (from above, whatever the
+        // rate), else from the fee BDK priced.
+        let estimate = self
+            .signed_weight_estimate(&first)
+            .map(|(weight, _)| weight.div_ceil(4) as usize)
+            .unwrap_or_else(|| vsize_from_target(first_fee, first_rate));
+        let floor = cancel_floor(replaced_fee, replaced_vsize, estimate);
+        let requested =
+            target_fee_rate.map_or(0, |rate| ((rate as f64) * estimate as f64).ceil() as u64);
+        let final_fee = requested.max(floor);
         let (psbt, new_fee) = if final_fee > first_fee {
             self.build_selected_drain(&inputs, destination, None, Some(final_fee), frozen)?
         } else {
             (first, first_fee)
         };
-        let actual_rate = new_fee as f32 / estimate as f32;
-
-        Ok(FeeBumpPlan {
+        Ok(CancelBuild {
             psbt,
-            method: "cancel",
-            old_fee_sats: old_fee,
-            old_fee_rate: old_rate,
-            old_vsize: caps.vsize,
-            new_fee_sats: new_fee,
-            new_fee_rate: actual_rate,
-            new_vsize_est: estimate,
-            effective_fee_rate: actual_rate,
+            fee_sats: new_fee,
+            vsize: estimate,
+            min_fee_sats: floor,
         })
     }
 
@@ -1970,6 +2080,24 @@ mod tests {
 
     const ABANDON: &str = "abandon abandon abandon abandon abandon abandon abandon abandon \
                            abandon abandon abandon about";
+
+    /// A cancellation pays the replaced fee plus 1 sat/vB of its own size,
+    /// and more per vbyte than the replaced transaction.
+    #[test]
+    fn a_cancellation_floor_beats_both_bip125_rules() {
+        // Smaller than the replaced one: the increment decides.
+        assert_eq!(cancel_floor(282, 141, 110), 282 + 110);
+        // Larger: the rate decides (10 000 sat over 100 vB = 100 sat/vB).
+        assert_eq!(cancel_floor(10_000, 100, 200), 20_001);
+        for (fee, size, vsize) in [(141, 141, 110), (1, 1, 1), (999, 333, 334)] {
+            let floor = cancel_floor(fee, size, vsize);
+            assert!(floor >= fee + vsize as u64);
+            assert!(floor as f64 / vsize as f64 > fee as f64 / size as f64);
+        }
+        // Never panics on extremes.
+        assert_eq!(cancel_floor(u64::MAX, 1, 1), u64::MAX);
+        assert_eq!(cancel_floor(0, 0, 0), 1);
+    }
 
     /// Regtest and testnet derive the same scripts: a regtest wallet must
     /// never sync or broadcast through a testnet server (nor the reverse).

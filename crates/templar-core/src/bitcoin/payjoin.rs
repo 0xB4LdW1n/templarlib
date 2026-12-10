@@ -97,6 +97,9 @@ pub const REASON_SPENT_ELSEWHERE: &str = "spent_elsewhere";
 pub const REASON_USER: &str = "user";
 /// `payjoin_fallback` with `cause: "timeout"`: the host's wait ran out.
 pub const REASON_TIMEOUT: &str = "timeout";
+/// `payjoin_cancel`: a transaction spending the Original's inputs back to
+/// this wallet voided the payment.
+pub const REASON_CANCELLED: &str = "cancelled";
 
 /// Whole-request bound of a BIP 78 POST: the receiver signs before it
 /// answers.
