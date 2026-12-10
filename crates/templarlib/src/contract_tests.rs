@@ -6569,7 +6569,7 @@ fn hardware_routes_answer_unsupported_without_the_feature() {
 // ── Payjoin send (BIP 78 / BIP 77) ───────────────────────────────────────────
 
 /// The payjoin methods, gated together on the `payjoin` feature.
-const PAYJOIN_METHODS: [&str; 7] = [
+const PAYJOIN_METHODS: [&str; 8] = [
     "parse_bitcoin_uri",
     "payjoin_start",
     "payjoin_step",
@@ -6577,6 +6577,7 @@ const PAYJOIN_METHODS: [&str; 7] = [
     "payjoin_fallback",
     "payjoin_list",
     "payjoin_forget",
+    "payjoin_relays",
 ];
 
 #[cfg(not(feature = "payjoin"))]
@@ -6910,6 +6911,40 @@ mod payjoin_send {
             json!({ "uri": "bitcoin:tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx?pj=http://payee.example/pj" }),
         );
         assert!(err.starts_with("PAYJOIN_INVALID_URI: "), "{err}");
+    }
+
+    // ── payjoin_relays ───────────────────────────────────────────────────
+
+    #[test]
+    fn payjoin_relays_shows_origins_and_their_source_without_a_wallet() {
+        let mut env = TestEnv::new();
+        let r = env.ok("payjoin_relays", json!({}));
+        assert_keys("payjoin_relays", &r, &["relays", "source"]);
+        assert_eq!(r.as_object().unwrap().len(), 2, "{r}");
+        let relays: Vec<String> = serde_json::from_value(r["relays"].clone()).unwrap();
+        assert!(!relays.is_empty(), "{r}");
+        for relay in &relays {
+            assert_eq!(
+                templar_core::bitcoin::payjoin::origin(relay).as_deref(),
+                Some(relay.as_str()),
+                "an origin: {r}"
+            );
+        }
+        // The gate's environment names no relay: the defaults, in order.
+        if std::env::var_os(templar_core::endpoints::ENV_PAYJOIN_OHTTP_RELAYS).is_none() {
+            assert_eq!(r["source"], json!("default"));
+            assert_eq!(
+                relays,
+                templar_core::endpoints::DEFAULT_PAYJOIN_OHTTP_RELAYS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>()
+            );
+        } else {
+            assert_eq!(r["source"], json!("env"));
+        }
+        // Parameters are not needed and not read.
+        assert_eq!(env.ok("payjoin_relays", json!({ "x": 1 })), r);
     }
 
     // ── payjoin_start ────────────────────────────────────────────────────

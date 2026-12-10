@@ -434,7 +434,7 @@ Bitcoin chain view, claim-evidence checks), `LiquidChain::fed_peg` and
 |---|---|---|
 | `hardware` | on | No USB stack in the build (no hidapi, serialport, Ledger client, `lwk_jade`, CBOR dialect, and no libudev on Linux). The 14 USB methods stay in `METHODS` and answer `HW_UNSUPPORTED: …`; `hwi_status` answers `hardware_supported: false`. QR air-gap signing, watch-only wallets and `derive_liquid_descriptor` remain. |
 | `protocol` | on | No `templar_core::liquid::protocol`, and `get_protocol_escrow_xpub`, `protocol_check_pset`, `protocol_is_check_pset` are absent from `METHODS` and from dispatch. |
-| `payjoin` | on | No `payjoin` crate and no `templar_core::bitcoin::payjoin`; `parse_bitcoin_uri` and the six `payjoin_*` methods are absent from `METHODS` and from dispatch. `list_activity` still has `payjoin` (always false), and `delete_wallet` still removes a wallet's session files. |
+| `payjoin` | on | No `payjoin` crate and no `templar_core::bitcoin::payjoin`; `parse_bitcoin_uri` and the seven `payjoin_*` methods are absent from `METHODS` and from dispatch. `list_activity` still has `payjoin` (always false), and `delete_wallet` still removes a wallet's session files. |
 
 `templarlib`'s features forward to `templar-core`'s
 (`protocol = ["templar-core/protocol"]`, `hardware =

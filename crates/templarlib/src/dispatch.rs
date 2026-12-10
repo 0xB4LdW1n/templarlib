@@ -639,6 +639,10 @@ fn try_dispatch(state: &mut AppState, method: &str, params: &Value) -> Result<Va
             payjoin::parse_uri(state, &p).map(|v| serde_json::to_value(v).unwrap())
         }
 
+        // Settings: which relays v2 rounds go through. No wallet, offline.
+        #[cfg(feature = "payjoin")]
+        "payjoin_relays" => Ok(serde_json::to_value(payjoin::relays(state)).unwrap()),
+
         #[cfg(feature = "payjoin")]
         "payjoin_start" => {
             let p: PayjoinStartParams =

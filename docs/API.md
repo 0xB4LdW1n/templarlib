@@ -6,13 +6,13 @@ Every method `TemplarLib::call` accepts, read from
 `crates/templarlib/src/types.rs`. When this page and the code disagree, the
 code is right and this page has a bug.
 
-**110 methods** with the default features (`METHODS` in
+**111 methods** with the default features (`METHODS` in
 `crates/templarlib/src/lib.rs`, also `TemplarLib::methods()`):
 
 - 100 always present;
 - 3 only with the `protocol` feature, marked **[protocol]**: without it they
   are absent from `METHODS` and answer `Unknown method`;
-- 7 only with the `payjoin` feature, marked **[payjoin]**: the same,
+- 8 only with the `payjoin` feature, marked **[payjoin]**: the same,
   absent and `Unknown method` without it;
 - 14 of the 100 marked **[hardware]** need the `hardware` feature: without it
   they stay in `METHODS` and answer `HW_UNSUPPORTED: Hardware wallets over
@@ -975,7 +975,7 @@ Returns: `string`, the txid. Errors: not finalizable; broadcast errors.
 
 ## Payjoin send (BIP 78 / BIP 77)
 
-**[payjoin]**: the seven methods below, absent without the feature.
+**[payjoin]**: the eight methods below, absent without the feature.
 Pay a payjoin URI: the receiver adds one of its own coins to the payment,
 so the transaction does not show which coins are whose. The engine is the
 sender only. Both protocol versions: v1 (BIP 78, a `pj=` HTTPS endpoint
@@ -1214,6 +1214,20 @@ session it answers the same `txid` again.
 
 Returns: `{txid}`. Errors: `PAYJOIN_STATE` (`completed`), a coin of the
 Original frozen since, broadcast errors (state kept, `last_error` set).
+
+### `payjoin_relays`
+
+**[payjoin]**. The OHTTP relays a v2 round may go through, for display
+(Settings). Offline; no wallet needed; no parameters.
+
+Returns: `{relays: [string], source: "env" | "default"}`. `relays` are
+origins (`scheme://host[:port]`, no path or credentials) in the
+configured order; a round starts from a random one per session and skips
+any on the directory's own domain. `source` follows the
+[endpoint precedence](ARCHITECTURE.md#networks-and-chain-access), with the same wire
+names as the `source` of `get_test_server`'s `active` servers:
+`TEMPLAR_PAYJOIN_OHTTP_RELAYS` (`env`) or the built-in list (`default`);
+a test-server profile and the settings name no relay.
 
 ### `payjoin_list`
 

@@ -12,7 +12,7 @@ with 0, any release may change the method contract.
 - Payjoin send, BIP 78 (v1) and BIP 77 (v2), behind the new default
   feature `payjoin` (both crates; `payjoin` crate 1.3, no async runtime):
   `parse_bitcoin_uri`, `payjoin_start`, `payjoin_step`, `payjoin_finish`,
-  `payjoin_fallback`, `payjoin_list`, `payjoin_forget`. A session signs and
+  `payjoin_fallback`, `payjoin_list`, `payjoin_forget`, `payjoin_relays`. A session signs and
   stores the Original first, makes one network round per `payjoin_step`,
   checks the receiver's proposal (the crate's checklist plus the wallet's
   own), and ends with the payjoin or the Original broadcast. Every wallet
@@ -28,6 +28,8 @@ with 0, any release may change the method contract.
   ([Threading](docs/ARCHITECTURE.md#payjoin-rounds-and-the-lock)).
 - OHTTP relays for v2: `TEMPLAR_PAYJOIN_OHTTP_RELAYS`, else the operators
   listed on payjoin.org (`Endpoints::payjoin_ohttp_relays`).
+  `payjoin_relays {}` shows them for Settings: `{relays, source}`, origins
+  in the configured order and `env` | `default`; offline, no wallet.
 - `list_activity` rows gain `payjoin: bool`, true for the final
   transaction of a completed payjoin session.
 - `preview_transaction` takes an optional `payjoin_uri` and then answers

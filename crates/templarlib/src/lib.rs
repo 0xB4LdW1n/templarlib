@@ -104,6 +104,8 @@ pub const METHODS: &[&str] = &[
     "payjoin_list",
     #[cfg(feature = "payjoin")]
     "payjoin_forget",
+    #[cfg(feature = "payjoin")]
+    "payjoin_relays",
     "issue_asset",
     "reissue_asset",
     "burn_asset",

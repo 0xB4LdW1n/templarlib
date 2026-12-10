@@ -49,7 +49,7 @@ use crate::handlers::PAYJOIN_DIR;
 use crate::state::AppState;
 use crate::types::{
     ParseBitcoinUriParams, PayjoinFinishParams, PayjoinIdParams, PayjoinIoDto, PayjoinProposalDto,
-    PayjoinSessionDto, PayjoinStartParams, PayjoinUriDto, PaymentUriDto,
+    PayjoinRelaysDto, PayjoinSessionDto, PayjoinStartParams, PayjoinUriDto, PaymentUriDto,
 };
 
 const CREATED: &str = "created";
@@ -341,6 +341,23 @@ pub fn parse_uri(state: &AppState, p: &ParseBitcoinUriParams) -> Result<PaymentU
             output_substitution: e.output_substitution,
         }),
     })
+}
+
+// ── payjoin_relays ───────────────────────────────────────────────────────────
+
+/// The OHTTP relays a v2 round may use (`Endpoints::payjoin_ohttp_relays`)
+/// and where the list came from, as origins: a relay URL may carry a path
+/// or credentials, which Settings does not show. Offline.
+pub fn relays(state: &AppState) -> PayjoinRelaysDto {
+    let resolved = state.endpoints().payjoin_ohttp_relays();
+    PayjoinRelaysDto {
+        relays: resolved
+            .value
+            .iter()
+            .filter_map(|r| pj::origin(r))
+            .collect(),
+        source: resolved.source.as_str().to_string(),
+    }
 }
 
 // ── payjoin_start ────────────────────────────────────────────────────────────

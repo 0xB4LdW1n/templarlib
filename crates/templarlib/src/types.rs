@@ -1328,3 +1328,13 @@ pub struct PayjoinSessionDto {
     #[serde(default)]
     pub fee_allowance_sats: i64,
 }
+
+/// `payjoin_relays`: the OHTTP relays a v2 payjoin may use, as Settings
+/// shows them.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct PayjoinRelaysDto {
+    /// Origins (`scheme://host[:port]`), in the configured order.
+    pub relays: Vec<String>,
+    /// Where the list came from: `env` | `default`.
+    pub source: String,
+}
