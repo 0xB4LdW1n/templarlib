@@ -54,8 +54,8 @@ use crate::handlers::PAYJOIN_DIR;
 use crate::state::AppState;
 use crate::types::{
     FallbackCause, ParseBitcoinUriParams, PayjoinFallbackParams, PayjoinFinishParams,
-    PayjoinIdParams, PayjoinIoDto, PayjoinProposalDto, PayjoinRelaysDto, PayjoinSessionDto,
-    PayjoinStartParams, PayjoinUriDto, PaymentUriDto,
+    PayjoinIdParams, PayjoinIoDto, PayjoinOriginalDto, PayjoinProposalDto, PayjoinRelaysDto,
+    PayjoinSessionDto, PayjoinStartParams, PayjoinUriDto, PaymentUriDto,
 };
 
 const CREATED: &str = "created";
@@ -618,6 +618,7 @@ pub fn start(state: &AppState, p: &PayjoinStartParams) -> Result<PayjoinSessionD
     let started = pj::start_sender(&p.uri, network, &original, amount, contribution, p.fee_rate)?;
 
     let id = pj::new_session_id();
+    let (inputs, outputs) = io_rows(btc, &original, &original, &uri.address);
     let session = PayjoinSessionDto {
         id: id.clone(),
         version: started.protocol.version(),
@@ -638,6 +639,11 @@ pub fn start(state: &AppState, p: &PayjoinStartParams) -> Result<PayjoinSessionD
         reason_code: None,
         original_exposed: false,
         fee_allowance_sats: started.offered_contribution_sats as i64,
+        original: PayjoinOriginalDto {
+            inputs,
+            outputs,
+            fee_sats: original_fee as i64,
+        },
     };
     let mut file = SessionFile {
         format: FILE_FORMAT,
@@ -1014,30 +1020,7 @@ fn judge(
     btc.restore_own_psbt_data(&mut proposal)
         .map_err(|e| e.to_string())?;
 
-    let own: BTreeSet<OutPoint> = original
-        .unsigned_tx
-        .input
-        .iter()
-        .map(|i| i.previous_output)
-        .collect();
-    let (inputs, outputs) =
-        btc.preview_psbt_io(&proposal, std::slice::from_ref(&file.session.address));
-    let inputs = inputs
-        .into_iter()
-        .zip(&proposal.unsigned_tx.input)
-        .map(|(io, txin)| PayjoinIoDto {
-            io: io_to_dto(io),
-            is_mine: own.contains(&txin.previous_output),
-        })
-        .collect();
-    let outputs = outputs
-        .into_iter()
-        .zip(&proposal.unsigned_tx.output)
-        .map(|(io, out)| PayjoinIoDto {
-            io: io_to_dto(io),
-            is_mine: btc.is_mine(&out.script_pubkey),
-        })
-        .collect();
+    let (inputs, outputs) = io_rows(btc, &proposal, &original, &file.session.address);
     Ok((
         WalletManager::psbt_to_base64(&proposal),
         PayjoinProposalDto {
@@ -1049,6 +1032,41 @@ fn judge(
             amount_sats: facts.net_outflow_sats as i64,
         },
     ))
+}
+
+/// `psbt`'s inputs and outputs as the review shows them: an input is
+/// this wallet's when the Original spends it, an output when it pays this
+/// wallet.
+fn io_rows(
+    btc: &WalletManager,
+    psbt: &PartiallySignedTransaction,
+    original: &PartiallySignedTransaction,
+    payee: &str,
+) -> (Vec<PayjoinIoDto>, Vec<PayjoinIoDto>) {
+    let own: BTreeSet<OutPoint> = original
+        .unsigned_tx
+        .input
+        .iter()
+        .map(|i| i.previous_output)
+        .collect();
+    let (inputs, outputs) = btc.preview_psbt_io(psbt, &[payee.to_string()]);
+    let inputs = inputs
+        .into_iter()
+        .zip(&psbt.unsigned_tx.input)
+        .map(|(io, txin)| PayjoinIoDto {
+            io: io_to_dto(io),
+            is_mine: own.contains(&txin.previous_output),
+        })
+        .collect();
+    let outputs = outputs
+        .into_iter()
+        .zip(&psbt.unsigned_tx.output)
+        .map(|(io, out)| PayjoinIoDto {
+            io: io_to_dto(io),
+            is_mine: btc.is_mine(&out.script_pubkey),
+        })
+        .collect();
+    (inputs, outputs)
 }
 
 /// `payjoin_step` with the round inside the lock (dispatch; the host path

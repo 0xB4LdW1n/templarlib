@@ -61,6 +61,8 @@ with 0, any release may change the method contract.
   optional `cause` (`user` | `timeout`), recorded only when the engine set
   no code. `templar-core`: the `REASON_*` constants; `StepOutcome::Fatal`
   carries its code.
+- The session object gains `original: {inputs, outputs, fee_sats}`, the
+  Original as signed in the proposal's io shape (`is_mine` on each row).
 - `templar-core`: `bitcoin::payjoin` (URI parsing, the v1/v2 sender
   rounds, `check_proposal`), `http::send_bytes`,
   `WalletManager::own_utxo` and `restore_own_psbt_data`;

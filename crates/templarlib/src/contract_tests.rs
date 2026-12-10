@@ -6608,7 +6608,7 @@ mod payjoin_send {
     use super::*;
 
     /// The keys of a payjoin session object (docs/API.md).
-    const SESSION_KEYS: [&str; 19] = [
+    const SESSION_KEYS: [&str; 20] = [
         "id",
         "version",
         "state",
@@ -6628,6 +6628,7 @@ mod payjoin_send {
         "reason_code",
         "original_exposed",
         "fee_allowance_sats",
+        "original",
     ];
 
     /// The receiver's wallet: another BIP39 test vector.
@@ -6997,9 +6998,56 @@ mod payjoin_send {
         assert!(s["expires_at"].is_null());
         assert!(s["original_fee_sats"].as_i64().unwrap() > 0);
         assert_eq!(s["original_exposed"], json!(false));
-        for key in ["proposal_psbt", "proposal", "txid", "last_error", "reason"] {
+        for key in [
+            "proposal_psbt",
+            "proposal",
+            "txid",
+            "last_error",
+            "reason",
+            "reason_code",
+        ] {
             assert!(s[key].is_null(), "{key}: {s}");
         }
+
+        // The Original as signed, in the proposal's io shape.
+        let o = &s["original"];
+        assert_keys("original", o, &["inputs", "outputs", "fee_sats"]);
+        assert_eq!(o["fee_sats"], s["original_fee_sats"]);
+        let signed = original_of(&env, &id, &s);
+        let inputs = o["inputs"].as_array().unwrap();
+        let outputs = o["outputs"].as_array().unwrap();
+        assert_eq!(inputs.len(), signed.unsigned_tx.input.len());
+        assert_eq!(outputs.len(), signed.unsigned_tx.output.len());
+        for (io, txin) in inputs.iter().zip(&signed.unsigned_tx.input) {
+            assert_keys(
+                "original io",
+                io,
+                &["outpoint", "address", "amount_sats", "is_change", "is_mine"],
+            );
+            assert_eq!(io["outpoint"], json!(txin.previous_output.to_string()));
+            assert_eq!(io["is_mine"], json!(true), "{io}");
+        }
+        let to_payee: Vec<&Value> = outputs
+            .iter()
+            .filter(|o| o["address"] == json!(payee.address))
+            .collect();
+        assert_eq!(to_payee.len(), 1, "{o}");
+        assert_eq!(to_payee[0]["amount_sats"], json!(60_000));
+        assert_eq!(to_payee[0]["is_mine"], json!(false));
+        assert_eq!(to_payee[0]["is_change"], json!(false));
+        let change: Vec<&Value> = outputs
+            .iter()
+            .filter(|o| o["is_mine"] == json!(true))
+            .collect();
+        assert_eq!(change.len(), 1, "{o}");
+        assert_eq!(change[0]["is_change"], json!(true));
+        let sum = |rows: &[Value]| -> i64 {
+            rows.iter()
+                .map(|r| r["amount_sats"].as_i64().unwrap())
+                .sum()
+        };
+        assert_eq!(sum(inputs) - sum(outputs), o["fee_sats"].as_i64().unwrap());
+
         let sid = s["id"].as_str().unwrap();
         assert!(sid.len() == 16 && sid.bytes().all(|b| b.is_ascii_hexdigit()));
 

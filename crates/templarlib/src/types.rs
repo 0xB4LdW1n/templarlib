@@ -1288,6 +1288,15 @@ pub struct PayjoinIoDto {
     pub is_mine: bool,
 }
 
+/// The Original as this wallet signed it, in the proposal's shape (the
+/// "as you signed it" side of the review).
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct PayjoinOriginalDto {
+    pub inputs: Vec<PayjoinIoDto>,
+    pub outputs: Vec<PayjoinIoDto>,
+    pub fee_sats: i64,
+}
+
 /// The receiver's proposal as the user reviews it before signing.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct PayjoinProposalDto {
@@ -1350,6 +1359,9 @@ pub struct PayjoinSessionDto {
     /// `payjoin_fee_allowance_sats` for the same build.
     #[serde(default)]
     pub fee_allowance_sats: i64,
+    /// The Original's inputs, outputs and fee, from `payjoin_start` on.
+    #[serde(default)]
+    pub original: PayjoinOriginalDto,
 }
 
 /// `payjoin_relays`: the OHTTP relays a v2 payjoin may use, as Settings

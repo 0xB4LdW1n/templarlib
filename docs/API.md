@@ -1026,7 +1026,15 @@ a stable code, below; null while there is none), `original_exposed: bool` (the O
 `payjoin_forget`), `fee_allowance_sats: int` (the most the receiver may
 take from this wallet's change toward the fee of the input it adds, BIP 78
 `maxadditionalfeecontribution`; 0 without change; what
-`preview_transaction` showed for the same build).
+`preview_transaction` showed for the same build), `original:
+PayjoinOriginal` (always present).
+
+**PayjoinOriginal**: the Original as this wallet signed it, in the
+proposal's shape, for the "as you signed it" side of the review:
+`inputs: [PayjoinIo]` (all `is_mine: true`), `outputs: [PayjoinIo]` (the
+payee's with `is_mine: false`; this wallet's change with `is_mine: true`,
+`is_change: true`), `fee_sats: int` (= `original_fee_sats`: the inputs
+minus the outputs).
 
 **PayjoinProposal**: `inputs: [PayjoinIo]`, `outputs: [PayjoinIo]`,
 `receiver_inputs: int`, `fee_sats: int` (of the payjoin),
