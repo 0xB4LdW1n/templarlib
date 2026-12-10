@@ -1201,6 +1201,70 @@ impl WalletManager {
             .map_err(|e| BitcoinError::SigningFailed(e.to_string()).into())
     }
 
+    /// Signs and finalizes `coin`, the one input of this wallet in a payjoin
+    /// proposal it received, and nothing else: every other input must be a
+    /// coin this wallet does not know, and is left untouched (the sender
+    /// signs it). The proposal carries only the coin's witness UTXO, which a
+    /// segwit v0 signature commits to; it must match the wallet's own
+    /// record of the coin, unspent.
+    pub fn sign_payjoin_input(
+        &self,
+        psbt: &mut PartiallySignedTransaction,
+        coin: &bdk::bitcoin::OutPoint,
+    ) -> Result<(), TemplarError> {
+        let fail = |why: String| TemplarError::from(BitcoinError::SigningFailed(why));
+        let index = psbt
+            .unsigned_tx
+            .input
+            .iter()
+            .position(|i| i.previous_output == *coin)
+            .ok_or_else(|| fail(format!("the proposal does not spend coin {coin}")))?;
+        let utxo = self
+            .own_utxo(coin)
+            .filter(|u| !u.is_spent)
+            .ok_or_else(|| fail(format!("coin {coin} is not an unspent coin of this wallet")))?;
+        if psbt.inputs[index].witness_utxo.as_ref() != Some(&utxo.txout) {
+            return Err(fail(format!(
+                "the proposal describes coin {coin} differently from this wallet"
+            )));
+        }
+        if let Some(other) = psbt
+            .unsigned_tx
+            .input
+            .iter()
+            .enumerate()
+            .find(|(i, txin)| *i != index && self.own_utxo(&txin.previous_output).is_some())
+        {
+            return Err(fail(format!(
+                "input {} also spends a coin of this wallet",
+                other.0
+            )));
+        }
+        let before = psbt.inputs.clone();
+        self.wallet
+            .sign(
+                psbt,
+                SignOptions {
+                    trust_witness_utxo: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| fail(e.to_string()))?;
+        let input = &psbt.inputs[index];
+        if input.final_script_witness.is_none() {
+            return Err(fail(format!("coin {coin} could not be signed")));
+        }
+        let others_untouched = before
+            .iter()
+            .zip(&psbt.inputs)
+            .enumerate()
+            .all(|(i, (a, b))| i == index || a == b);
+        if !others_untouched {
+            return Err(fail("signing changed another party's input".into()));
+        }
+        Ok(())
+    }
+
     /// Signs a PSBT with the wallet's embedded key(s) WITHOUT attempting
     /// finalization.
     ///

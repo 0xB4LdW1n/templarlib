@@ -28,6 +28,22 @@ pub fn client(timeout: Duration) -> Result<Client, String> {
         .map_err(|e| error_text(&e))
 }
 
+/// [`client`] whose every request goes through the HTTP proxy `proxy`: an
+/// `https://` URL is reached through a `CONNECT` tunnel, so the proxy sees
+/// only the target's host and port and the TLS session is end to end.
+/// HTTP/1 only, as a tunnel needs. The system's proxy settings are not read.
+pub fn client_through(timeout: Duration, proxy: &str) -> Result<Client, String> {
+    let proxy = reqwest::Proxy::all(proxy).map_err(|e| error_text(&e))?;
+    Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .proxy(proxy)
+        .http1_only()
+        .build()
+        .map_err(|e| error_text(&e))
+}
+
 /// A reqwest error without the URL it was about.
 pub fn error_text(e: &reqwest::Error) -> String {
     let mut s = strip_url(&e.to_string());

@@ -66,6 +66,12 @@ pub const ERR_PAYJOIN_RESERVED: &str = "PAYJOIN_RESERVED";
 /// The Original has left this device, so the receiver can broadcast it at
 /// any time: the session ends only by broadcasting a transaction.
 pub const ERR_PAYJOIN_ORIGINAL_EXPOSED: &str = "PAYJOIN_ORIGINAL_EXPOSED";
+/// Receive: no OHTTP relay could fetch the payjoin directory's keys; try
+/// again later.
+pub const ERR_PAYJOIN_UNREACHABLE: &str = "PAYJOIN_UNREACHABLE";
+/// Receive: this kind of wallet cannot receive with payjoin (only
+/// single-signature software wallets, which sign in the engine, can).
+pub const ERR_PAYJOIN_UNSUPPORTED_WALLET: &str = "PAYJOIN_UNSUPPORTED_WALLET";
 
 // Why a session did not end as a payjoin: the session's `reason_code`,
 // matched by hosts (docs/API.md).
@@ -103,22 +109,23 @@ pub const V2_POST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const V2_POLL_TIMEOUT: Duration = Duration::from_secs(45);
 /// Largest answer read from a relay. A BIP 77 answer is exactly
 /// [`payjoin::directory::ENCAPSULATED_MESSAGE_BYTES`].
-const V2_MAX_ANSWER_BYTES: u64 = 2 * payjoin::directory::ENCAPSULATED_MESSAGE_BYTES as u64;
+pub(crate) const V2_MAX_ANSWER_BYTES: u64 =
+    2 * payjoin::directory::ENCAPSULATED_MESSAGE_BYTES as u64;
 /// Largest error text kept from a receiver or relay.
 const MAX_REASON_CHARS: usize = 240;
 
 /// `TAG: text`.
-fn tagged(tag: &str, text: impl std::fmt::Display) -> String {
+pub(crate) fn tagged(tag: &str, text: impl std::fmt::Display) -> String {
     format!("{tag}: {text}")
 }
 
-fn bounded(text: impl std::fmt::Display) -> String {
+pub(crate) fn bounded(text: impl std::fmt::Display) -> String {
     printable(&text.to_string(), MAX_REASON_CHARS)
 }
 
 /// The rust-bitcoin 0.32 network of a wallet network. Mainnet is refused:
 /// this wallet runs on test networks only.
-fn payjoin_network(network: Network) -> Result<pjb::Network, String> {
+pub(crate) fn payjoin_network(network: Network) -> Result<pjb::Network, String> {
     match network {
         Network::Testnet => Ok(pjb::Network::Testnet),
         Network::Regtest => Ok(pjb::Network::Regtest),
@@ -333,31 +340,36 @@ pub struct Started {
     pub output_substitution: bool,
 }
 
-/// An event log kept in memory: the session file is the durable copy, and
-/// the caller writes it before it returns.
-#[derive(Default)]
-struct EventLog(RefCell<Vec<SessionEvent>>);
+/// An event log kept in memory (a sender's or a receiver's): the session
+/// file is the durable copy, and the caller writes it before it returns.
+pub(crate) struct EventLog<E>(RefCell<Vec<E>>);
 
-impl EventLog {
-    fn new(events: &[SessionEvent]) -> Self {
+impl<E: Clone> EventLog<E> {
+    pub(crate) fn new(events: &[E]) -> Self {
         Self(RefCell::new(events.to_vec()))
     }
 
-    fn into_events(self) -> Vec<SessionEvent> {
+    pub(crate) fn into_events(self) -> Vec<E> {
         self.0.into_inner()
     }
 }
 
-impl SessionPersister for EventLog {
-    type InternalStorageError = std::convert::Infallible;
-    type SessionEvent = SessionEvent;
+impl<E> Default for EventLog<E> {
+    fn default() -> Self {
+        Self(RefCell::new(Vec::new()))
+    }
+}
 
-    fn save_event(&self, event: SessionEvent) -> Result<(), Self::InternalStorageError> {
+impl<E: Clone + 'static> SessionPersister for EventLog<E> {
+    type InternalStorageError = std::convert::Infallible;
+    type SessionEvent = E;
+
+    fn save_event(&self, event: E) -> Result<(), Self::InternalStorageError> {
         self.0.borrow_mut().push(event);
         Ok(())
     }
 
-    fn load(&self) -> Result<Box<dyn Iterator<Item = SessionEvent>>, Self::InternalStorageError> {
+    fn load(&self) -> Result<Box<dyn Iterator<Item = E>>, Self::InternalStorageError> {
         Ok(Box::new(self.0.borrow().clone().into_iter()))
     }
 
@@ -462,7 +474,7 @@ pub fn start_sender(
                 None => builder.build_non_incentivizing(min_fee_rate),
             }
             .map_err(|e| invalid(&e))?;
-            let log = EventLog::default();
+            let log = EventLog::<SessionEvent>::default();
             let Ok(_) = transition.save(&log);
             Protocol::V2(log.into_events())
         }
@@ -482,14 +494,21 @@ pub fn start_sender(
 
 // ── One network round ────────────────────────────────────────────────────────
 
-/// An HTTP POST to send, with its bounds.
+/// An HTTP request to send, with its bounds.
 #[derive(Debug, Clone)]
 pub struct HttpRequest {
+    /// `POST`, or `GET` (a directory's OHTTP keys).
+    pub method: &'static str,
     pub url: String,
+    /// The body's type for a POST; what is asked for (`Accept`) for a GET.
     pub content_type: &'static str,
     pub body: Vec<u8>,
     pub timeout: Duration,
     pub max_answer_bytes: u64,
+    /// An HTTP proxy the request is tunnelled through (`CONNECT`): the
+    /// OHTTP relay that fetches a directory's keys, so the directory never
+    /// sees this device's address.
+    pub proxy: Option<String>,
 }
 
 /// What came back: an HTTP status and body.
@@ -536,11 +555,13 @@ pub fn prepare(
             let (request, ctx) = sender.create_v1_post_request();
             Ok(Prepared {
                 request: HttpRequest {
+                    method: "POST",
                     url: request.url,
                     content_type: request.content_type,
                     body: request.body,
                     timeout: V1_TIMEOUT,
                     max_answer_bytes: payjoin::MAX_CONTENT_LENGTH as u64,
+                    proxy: None,
                 },
                 pending: Pending::V1(ctx),
             })
@@ -594,13 +615,15 @@ pub fn prepare(
     }
 }
 
-fn v2_request(request: payjoin::Request, timeout: Duration) -> HttpRequest {
+pub(crate) fn v2_request(request: payjoin::Request, timeout: Duration) -> HttpRequest {
     HttpRequest {
+        method: "POST",
         url: request.url,
         content_type: request.content_type,
         body: request.body,
         timeout,
         max_answer_bytes: V2_MAX_ANSWER_BYTES,
+        proxy: None,
     }
 }
 
@@ -736,15 +759,17 @@ pub fn process(
 /// The body of a relay's 200 answer; anything else is transient (another
 /// relay may do better next round).
 fn relay_body(answer: Result<HttpAnswer, String>) -> Result<Vec<u8>, StepOutcome> {
+    relay_answer(answer).map_err(StepOutcome::Transient)
+}
+
+/// The body of a relay's 200 answer, or why there is none (transient).
+pub(crate) fn relay_answer(answer: Result<HttpAnswer, String>) -> Result<Vec<u8>, String> {
     match answer {
-        Err(e) => Err(StepOutcome::Transient(format!(
+        Err(e) => Err(format!(
             "the OHTTP relay could not be reached: {}",
             bounded(e)
-        ))),
-        Ok(a) if a.status != 200 => Err(StepOutcome::Transient(format!(
-            "the OHTTP relay answered HTTP {}",
-            a.status
-        ))),
+        )),
+        Ok(a) if a.status != 200 => Err(format!("the OHTTP relay answered HTTP {}", a.status)),
         Ok(a) => Ok(a.body),
     }
 }

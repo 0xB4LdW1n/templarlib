@@ -99,8 +99,9 @@ default = ["hardware", "protocol", "payjoin"]
 # key and the proof-of-key check PSET, in `liquid::protocol`. Pure Rust, no
 # extra dependencies; a host that never talks to the protocol can leave it out.
 protocol = []
-# Payjoin send (`bitcoin::payjoin`): BIP 78 / BIP 77 sessions over the
-# blocking HTTP client. A host that never pays a payjoin URI can leave it out.
+# Payjoin send (`bitcoin::payjoin`: BIP 78 / BIP 77) and receive
+# (`bitcoin::payjoin_receive`: BIP 77) sessions over the blocking HTTP
+# client. A host that never uses payjoin can leave it out.
 payjoin = ["dep:payjoin"]
 # USB hardware wallets: Ledger and the other HID signers (hidapi), Jade over
 # serial (serialport, lwk_jade), Ledger's Bitcoin-app client and the CBOR

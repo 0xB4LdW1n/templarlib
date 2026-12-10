@@ -1,7 +1,7 @@
 //! The one place that decides which servers the wallet talks to: the order
 //! book, the Liquid chain backend, the Bitcoin network and its Electrum
-//! server, the parameters of a Liquid regtest, and the OHTTP relays a BIP 77
-//! payjoin goes through.
+//! server, the parameters of a Liquid regtest, and the OHTTP relays and the
+//! directory of a BIP 77 payjoin.
 //!
 //! Every value is resolved with the same precedence:
 //!
@@ -41,6 +41,17 @@ pub const ENV_SWAP_ADMIN_URL: &str = "TEMPLAR_SWAP_ADMIN_URL";
 /// Bitcoin regtest).
 #[cfg(feature = "payjoin")]
 pub const ENV_PAYJOIN_OHTTP_RELAYS: &str = "TEMPLAR_PAYJOIN_OHTTP_RELAYS";
+
+/// Overrides the BIP 77 directory a payjoin receive session's mailbox
+/// lives at (`payjoin_receive_start`).
+#[cfg(feature = "payjoin")]
+pub const ENV_PAYJOIN_DIRECTORY: &str = "TEMPLAR_PAYJOIN_DIRECTORY";
+
+/// The directory payjoin.org runs: where this wallet's receive mailboxes
+/// live unless `TEMPLAR_PAYJOIN_DIRECTORY` says otherwise. Its keys are
+/// fetched through one of the relays, never directly.
+#[cfg(feature = "payjoin")]
+pub const DEFAULT_PAYJOIN_DIRECTORY: &str = "https://payjo.in";
 
 /// The Payjoin Mailroom operators payjoin.org lists
 /// (<https://payjoin.org/mailroom>, "Payjoin Mailroom Operators", checked
@@ -263,6 +274,32 @@ impl Endpoints<'_> {
             Source::Default,
         )
     }
+
+    /// The BIP 77 directory of a receive session: `TEMPLAR_PAYJOIN_DIRECTORY`
+    /// when it is an `http(s)://host…` URL (else logged and ignored), else
+    /// [`DEFAULT_PAYJOIN_DIRECTORY`]. Like the relays, never from a
+    /// test-server profile.
+    pub fn payjoin_directory(&self) -> Resolved<String> {
+        if let Some(raw) = env_non_empty(ENV_PAYJOIN_DIRECTORY) {
+            match http_url(raw.trim()) {
+                Some(url) => return Resolved::new(url, Source::Env),
+                None => {
+                    eprintln!("[payjoin] {ENV_PAYJOIN_DIRECTORY} is not an http(s) URL; ignored")
+                }
+            }
+        }
+        Resolved::new(DEFAULT_PAYJOIN_DIRECTORY.to_string(), Source::Default)
+    }
+}
+
+/// `s` without a trailing slash when it is an `http(s)://host…` URL with no
+/// credentials in it.
+#[cfg(feature = "payjoin")]
+fn http_url(s: &str) -> Option<String> {
+    let ok = s.split_once("://").is_some_and(|(scheme, rest)| {
+        matches!(scheme, "http" | "https") && !rest.is_empty() && !rest.contains('@')
+    });
+    ok.then(|| s.trim_end_matches('/').to_string())
 }
 
 /// The `http(s)://host…` entries of a comma-separated list, trimmed and
@@ -273,15 +310,11 @@ fn parse_relay_list(raw: &str) -> Vec<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .filter_map(|s| {
-            let ok = s
-                .split_once("://")
-                .is_some_and(|(scheme, rest)| {
-                    matches!(scheme, "http" | "https") && !rest.is_empty() && !rest.contains('@')
-                });
-            if !ok {
+            let url = http_url(s);
+            if url.is_none() {
                 eprintln!("[payjoin] {ENV_PAYJOIN_OHTTP_RELAYS}: skipped an entry that is not an http(s) URL");
             }
-            ok.then(|| s.trim_end_matches('/').to_string())
+            url
         })
         .collect()
 }
@@ -605,6 +638,22 @@ mod tests {
         // A lab profile does not change them.
         let p = profile();
         assert_eq!(Endpoints::new(Some(&p)).payjoin_ohttp_relays(), r);
+    }
+
+    #[cfg(feature = "payjoin")]
+    #[test]
+    fn the_payjoin_directory_defaults_to_payjo_in() {
+        let d = Endpoints::default().payjoin_directory();
+        assert_eq!(d.source, Source::Default);
+        assert_eq!(d.value, DEFAULT_PAYJOIN_DIRECTORY);
+        let p = profile();
+        assert_eq!(Endpoints::new(Some(&p)).payjoin_directory(), d);
+        assert_eq!(
+            http_url("https://d.example/").as_deref(),
+            Some("https://d.example")
+        );
+        assert_eq!(http_url("ftp://d.example"), None);
+        assert_eq!(http_url("https://u:p@d.example"), None);
     }
 
     #[cfg(feature = "payjoin")]

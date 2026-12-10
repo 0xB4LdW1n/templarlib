@@ -7,6 +7,8 @@ pub mod hardware;
 pub mod multisig;
 #[cfg(feature = "payjoin")]
 pub mod payjoin;
+#[cfg(feature = "payjoin")]
+pub mod payjoin_receive;
 pub mod psbt;
 pub mod wallet;
 pub mod watch_only;
