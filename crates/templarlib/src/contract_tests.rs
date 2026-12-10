@@ -6569,7 +6569,7 @@ fn hardware_routes_answer_unsupported_without_the_feature() {
 // ── Payjoin send (BIP 78 / BIP 77) ───────────────────────────────────────────
 
 /// The payjoin methods, gated together on the `payjoin` feature.
-const PAYJOIN_METHODS: [&str; 14] = [
+const PAYJOIN_METHODS: [&str; 16] = [
     "parse_bitcoin_uri",
     "payjoin_start",
     "payjoin_step",
@@ -6577,6 +6577,8 @@ const PAYJOIN_METHODS: [&str; 14] = [
     "payjoin_fallback",
     "payjoin_list",
     "payjoin_forget",
+    "payjoin_cancel_preview",
+    "payjoin_cancel",
     "payjoin_relays",
     "payjoin_receive_start",
     "payjoin_receive_step",
@@ -6599,6 +6601,7 @@ fn payjoin_methods_are_absent_without_the_feature() {
 
 #[cfg(feature = "payjoin")]
 mod payjoin_send {
+    use std::collections::BTreeSet;
     use std::str::FromStr;
     use std::sync::{Arc, Mutex};
 
@@ -8760,6 +8763,450 @@ mod payjoin_send {
     }
 
     // ── Payjoin receive (BIP 77) ─────────────────────────────────────────
+
+    // ── payjoin_cancel_preview / payjoin_cancel ──────────────────────────
+
+    /// The keys of a cancellation preview (docs/API.md).
+    const CANCEL_KEYS: [&str; 9] = [
+        "fee_sats",
+        "fee_rate",
+        "min_fee_rate",
+        "vsize",
+        "amount_sats",
+        "address",
+        "inputs",
+        "psbt",
+        "signed",
+    ];
+
+    /// A v2 session whose Original was posted (`waiting`); broadcasts are
+    /// captured and nothing more is sent.
+    fn waiting_v2(
+        env: &mut TestEnv,
+        id: &str,
+    ) -> (Value, Arc<Mutex<Vec<bdk::bitcoin::Transaction>>>) {
+        let dir = Directory::new();
+        let payee = Payee::new();
+        let (_receiver, _events, uri) = v2_receiver(&dir, &payee);
+        serve_v2(env, dir);
+        let sent = capture_broadcasts(env);
+        let s = env.ok(
+            "payjoin_start",
+            json!({ "wallet_id": id, "uri": uri, "fee_rate": 2.0 }),
+        );
+        let w = env.ok("payjoin_step", json!({ "wallet_id": id, "id": s["id"] }));
+        assert_eq!(w["state"], json!("waiting"), "{w}");
+        assert_eq!(w["original_exposed"], json!(true));
+        no_network(env);
+        (w, sent)
+    }
+
+    fn preview(env: &mut TestEnv, ids: &Value, fee_rate: Option<f64>) -> Value {
+        let mut params = ids.clone();
+        if let Some(rate) = fee_rate {
+            params["fee_rate"] = json!(rate);
+        }
+        let p = env.ok("payjoin_cancel_preview", params);
+        assert_keys("payjoin_cancel_preview", &p, &CANCEL_KEYS);
+        assert_eq!(p.as_object().unwrap().len(), CANCEL_KEYS.len(), "{p}");
+        p
+    }
+
+    fn inputs_of(tx: &bdk::bitcoin::Transaction) -> BTreeSet<String> {
+        tx.input
+            .iter()
+            .map(|i| i.previous_output.to_string())
+            .collect()
+    }
+
+    fn reserved(env: &mut TestEnv, id: &str, outpoints: &BTreeSet<String>) -> bool {
+        let utxos = env.ok("list_utxos", json!({ "wallet_id": id, "chain": "BTC" }));
+        let held: Vec<bool> = outpoints
+            .iter()
+            .map(|op| utxo(&utxos, op)["reserved"] == json!(true))
+            .collect();
+        assert!(held.iter().all(|h| *h == held[0]), "{utxos}");
+        held[0]
+    }
+
+    #[test]
+    fn a_cancel_voids_a_waiting_original_and_frees_its_coins() {
+        let (mut env, id) = funded_env(&[100_000]);
+        let (s, sent) = waiting_v2(&mut env, &id);
+        let ids = json!({ "wallet_id": id, "id": s["id"] });
+        let original = original_of(&env, &id, &s).extract_tx();
+        let coins = inputs_of(&original);
+        assert!(reserved(&mut env, &id, &coins));
+        let err = env.err("payjoin_forget", ids.clone());
+        assert!(err.starts_with("PAYJOIN_ORIGINAL_EXPOSED: "), "{err}");
+        let err = env.err("payjoin_cancel", ids.clone());
+        assert!(
+            err.starts_with("PAYJOIN_STATE: ") && err.contains("payjoin_cancel_preview"),
+            "{err}"
+        );
+
+        // The least that replaces the Original, by default.
+        let p = preview(&mut env, &ids, None);
+        let original_fee = s["original_fee_sats"].as_u64().unwrap();
+        let fee = p["fee_sats"].as_u64().unwrap();
+        let vsize = p["vsize"].as_u64().unwrap();
+        assert!(fee >= original_fee + vsize, "{p}");
+        let original_rate = original_fee as f64 / original.vsize() as f64;
+        assert!(p["fee_rate"].as_f64().unwrap() > original_rate, "{p}");
+        assert!(p["min_fee_rate"].as_f64().unwrap() > original_rate, "{p}");
+        assert_eq!(p["signed"], json!(false));
+        let inputs: BTreeSet<String> = serde_json::from_value(p["inputs"].clone()).unwrap();
+        assert_eq!(inputs, coins);
+        assert_eq!(p["amount_sats"].as_u64().unwrap() + fee, 100_000);
+        // A preview sends nothing and changes no state.
+        assert!(sent.lock().unwrap().is_empty());
+        let listed = env.ok("payjoin_list", json!({ "wallet_id": id }));
+        assert_eq!(listed[0]["state"], json!("waiting"));
+
+        let done = env.ok("payjoin_cancel", ids.clone());
+        assert_keys("payjoin_cancel", &done, &["txid"]);
+        let txs = sent.lock().unwrap().clone();
+        assert_eq!(txs.len(), 1);
+        let void = &txs[0];
+        assert_eq!(done["txid"], json!(void.txid().to_string()));
+        // Exactly the Original's inputs, signed, to one address of ours.
+        assert_eq!(inputs_of(void), coins);
+        assert_eq!(void.input.len(), original.input.len());
+        assert!(void.input.iter().all(|i| !i.witness.is_empty()));
+        assert_eq!(void.output.len(), 1);
+        let btc = env.state.bitcoin.as_ref().unwrap();
+        assert!(btc.is_mine(&void.output[0].script_pubkey));
+        assert!(!original
+            .output
+            .iter()
+            .any(|o| o.script_pubkey == void.output[0].script_pubkey));
+        assert_eq!(
+            void.output[0].value,
+            p["amount_sats"].as_u64().unwrap(),
+            "{p}"
+        );
+        assert!(void.vsize() as u64 <= vsize);
+
+        let listed = env.ok("payjoin_list", json!({ "wallet_id": id }));
+        assert_eq!(listed[0]["state"], json!("cancelled"), "{listed}");
+        assert_eq!(listed[0]["txid"], done["txid"]);
+        assert_eq!(listed[0]["reason_code"], json!("cancelled"));
+        assert!(!reserved(&mut env, &id, &coins));
+        // Asked again: the same answer, nothing sent twice.
+        let again = env.ok("payjoin_cancel", ids.clone());
+        assert_eq!(again["txid"], done["txid"]);
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        for method in [
+            "payjoin_fallback",
+            "payjoin_finish",
+            "payjoin_cancel_preview",
+        ] {
+            let err = env.err(method, ids.clone());
+            assert!(err.starts_with("PAYJOIN_STATE: "), "{method}: {err}");
+        }
+
+        // In the history the cancellation is a transfer to itself: like an
+        // RBF cancel, a row that costs only its fee.
+        {
+            let btc = env.state.bitcoin.as_ref().unwrap();
+            let mut db = (*btc.wallet.database()).clone();
+            db.set_tx(&TransactionDetails {
+                transaction: Some(void.clone()),
+                txid: void.txid(),
+                received: void.output[0].value,
+                sent: 100_000,
+                fee: Some(fee),
+                confirmation_time: None,
+            })
+            .unwrap();
+        }
+        let history = env.ok("list_activity", json!({ "wallet_id": id }));
+        let row = history
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["txid"] == done["txid"])
+            .expect("the cancellation in the history");
+        assert_eq!(row["direction"], json!("outgoing"), "{row}");
+        assert_eq!(
+            row["amount"],
+            json!(format!("-{:.8} BTC", fee as f64 / 1e8)),
+            "{row}"
+        );
+        assert_eq!(row["payjoin"], json!(false));
+        let settled = env.ok("payjoin_step", ids.clone());
+        assert_eq!(settled["state"], json!("cancelled"), "{settled}");
+        assert!(env.ok("payjoin_forget", ids).is_null());
+    }
+
+    #[test]
+    fn a_ready_failed_or_expired_session_can_be_cancelled() {
+        // proposal_ready: the receiver's proposal is never signed.
+        let (mut env, id) = funded_env(&[100_000]);
+        let (s, sent) = ready_v1(&mut env, &id);
+        let ids = json!({ "wallet_id": id, "id": s["id"] });
+        preview(&mut env, &ids, Some(5.0));
+        let done = env.ok("payjoin_cancel", ids.clone());
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        let listed = env.ok("payjoin_list", json!({ "wallet_id": id }));
+        assert_eq!(listed[0]["state"], json!("cancelled"));
+        assert_eq!(listed[0]["txid"], done["txid"]);
+
+        // failed: the engine's cause stays, the state says cancelled.
+        let (mut env, id) = funded_env(&[100_000]);
+        let payee = Payee::new();
+        let sent = capture_broadcasts(&mut env);
+        let s = start_v1(&mut env, &id, &payee);
+        let ids = json!({ "wallet_id": id, "id": s["id"] });
+        env.state.payjoin_transport = Some(Arc::new(|_: &HttpRequest| {
+            Ok(HttpAnswer {
+                status: 400,
+                body: br#"{"errorCode":"unavailable","message":"no"}"#.to_vec(),
+            })
+        }));
+        let f = env.ok("payjoin_step", ids.clone());
+        assert_eq!(f["state"], json!("failed"), "{f}");
+        preview(&mut env, &ids, None);
+        env.ok("payjoin_cancel", ids.clone());
+        let listed = env.ok("payjoin_list", json!({ "wallet_id": id }));
+        assert_eq!(listed[0]["state"], json!("cancelled"));
+        assert_eq!(listed[0]["reason_code"], json!("receiver_error"));
+        assert_eq!(sent.lock().unwrap().len(), 1);
+
+        // expired after its Original was posted.
+        let (mut env, id) = funded_env(&[100_000]);
+        let (s, sent) = waiting_v2(&mut env, &id);
+        let ids = json!({ "wallet_id": id, "id": s["id"] });
+        let path = session_file(&env, &id, s["id"].as_str().unwrap());
+        let mut file: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        file["session"]["expires_at"] = json!(1);
+        std::fs::write(&path, file.to_string()).unwrap();
+        let e = env.ok("payjoin_step", ids.clone());
+        assert_eq!(e["state"], json!("expired"), "{e}");
+        preview(&mut env, &ids, None);
+        env.ok("payjoin_cancel", ids.clone());
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        let listed = env.ok("payjoin_list", json!({ "wallet_id": id }));
+        assert_eq!(listed[0]["state"], json!("cancelled"));
+    }
+
+    #[test]
+    fn a_cancel_is_refused_before_the_original_leaves_or_once_it_is_out() {
+        // Never sent: forgetting is free, there is nothing to cancel.
+        let (mut env, id) = funded_env(&[100_000, 50_000]);
+        let payee = Payee::new();
+        no_network(&mut env);
+        let s = start_v1(&mut env, &id, &payee);
+        let ids = json!({ "wallet_id": id, "id": s["id"] });
+        for method in ["payjoin_cancel_preview", "payjoin_cancel"] {
+            let err = env.err(method, ids.clone());
+            assert!(
+                err.starts_with("PAYJOIN_STATE: ") && err.contains("payjoin_forget"),
+                "{method}: {err}"
+            );
+        }
+        assert!(env.ok("payjoin_forget", ids).is_null());
+
+        // The Original in the history: the payment went out.
+        let (s, sent) = waiting_v2(&mut env, &id);
+        let ids = json!({ "wallet_id": id, "id": s["id"] });
+        preview(&mut env, &ids, None);
+        let original = original_of(&env, &id, &s).extract_tx();
+        record(&env, &original);
+        let err = env.err("payjoin_cancel", ids.clone());
+        assert!(
+            err.starts_with("PAYJOIN_STATE: ") && err.contains("went out"),
+            "{err}"
+        );
+        let err = env.err("payjoin_cancel_preview", ids.clone());
+        assert!(err.starts_with("PAYJOIN_STATE: "), "{err}");
+        assert!(sent.lock().unwrap().is_empty());
+        let listed = env.ok("payjoin_list", json!({ "wallet_id": id }));
+        assert_eq!(listed[0]["state"], json!("fallback"));
+        assert_eq!(listed[0]["reason_code"], json!("original_seen"));
+    }
+
+    #[test]
+    fn a_cancel_must_outbid_the_original() {
+        let (mut env, id) = funded_env(&[100_000]);
+        let (s, _sent) = waiting_v2(&mut env, &id);
+        let ids = json!({ "wallet_id": id, "id": s["id"] });
+        let original = original_of(&env, &id, &s).extract_tx();
+        let original_fee = s["original_fee_sats"].as_u64().unwrap();
+        let original_rate = original_fee as f64 / original.vsize() as f64;
+
+        // At or below the Original's rate: refused; out of range: refused.
+        for rate in [original_rate, 1.0] {
+            let mut params = ids.clone();
+            params["fee_rate"] = json!(rate);
+            let err = env.err("payjoin_cancel_preview", params);
+            assert!(err.contains("must be higher"), "{rate}: {err}");
+        }
+        let mut params = ids.clone();
+        params["fee_rate"] = json!(5_000.0);
+        let err = env.err("payjoin_cancel_preview", params);
+        assert!(err.contains("outside the accepted range"), "{err}");
+
+        // Just above it: raised to the floor.
+        let least = preview(&mut env, &ids, None);
+        let floor = least["fee_sats"].as_u64().unwrap();
+        let vsize = least["vsize"].as_u64().unwrap();
+        assert!(floor >= original_fee + vsize, "{least}");
+        let nudged = preview(&mut env, &ids, Some(original_rate + 0.05));
+        assert_eq!(nudged["fee_sats"].as_u64().unwrap(), floor, "{nudged}");
+        // The minimum it names is accepted as is.
+        let at_min = preview(&mut env, &ids, least["min_fee_rate"].as_f64());
+        assert!(at_min["fee_sats"].as_u64().unwrap() >= floor, "{at_min}");
+        // A higher rate pays more.
+        let fast = preview(&mut env, &ids, Some(20.0));
+        assert!(fast["fee_sats"].as_u64().unwrap() >= 20 * vsize, "{fast}");
+        assert!(fast["fee_rate"].as_f64().unwrap() >= 20.0, "{fast}");
+    }
+
+    #[test]
+    fn a_frozen_input_is_never_cancelled_with() {
+        let (mut env, id) = funded_env(&[100_000]);
+        let (s, sent) = waiting_v2(&mut env, &id);
+        let ids = json!({ "wallet_id": id, "id": s["id"] });
+        preview(&mut env, &ids, None);
+        let original = original_of(&env, &id, &s).extract_tx();
+        let coin = original.input[0].previous_output.to_string();
+        let freeze = |frozen: bool| json!({ "wallet_id": id, "chain": "BTC", "outpoints": [coin], "frozen": frozen });
+        env.ok("set_utxos_frozen", freeze(true));
+        for method in ["payjoin_cancel", "payjoin_cancel_preview"] {
+            let err = env.err(method, ids.clone());
+            assert!(err.contains("frozen"), "{method}: {err}");
+        }
+        assert!(sent.lock().unwrap().is_empty());
+        let listed = env.ok("payjoin_list", json!({ "wallet_id": id }));
+        assert_eq!(listed[0]["state"], json!("waiting"));
+        env.ok("set_utxos_frozen", freeze(false));
+        env.ok("payjoin_cancel", ids);
+        assert_eq!(sent.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_failed_cancel_broadcast_changes_nothing_and_is_sent_again_as_signed() {
+        let (mut env, id) = funded_env(&[100_000]);
+        let (s, _sent) = waiting_v2(&mut env, &id);
+        let ids = json!({ "wallet_id": id, "id": s["id"] });
+        let coins = inputs_of(&original_of(&env, &id, &s).extract_tx());
+        let p = preview(&mut env, &ids, None);
+        let before = env.ok("payjoin_list", json!({ "wallet_id": id }))[0].clone();
+
+        let tried = Arc::new(Mutex::new(Vec::new()));
+        let log = tried.clone();
+        env.state.payjoin_broadcast = Some(Arc::new(move |tx: &bdk::bitcoin::Transaction| {
+            log.lock().unwrap().push(tx.clone());
+            Err("electrum: timeout".into())
+        }));
+        let err = env.err("payjoin_cancel", ids.clone());
+        assert!(err.contains("timeout"), "{err}");
+        let after = env.ok("payjoin_list", json!({ "wallet_id": id }))[0].clone();
+        assert!(after["last_error"].as_str().unwrap().contains("timeout"));
+        let mut unchanged = after.clone();
+        unchanged["last_error"] = before["last_error"].clone();
+        assert_eq!(unchanged, before);
+        assert!(reserved(&mut env, &id, &coins));
+        // The signed one is kept: the preview shows it as is.
+        let again = preview(&mut env, &ids, None);
+        assert_eq!(again["signed"], json!(true));
+        assert_eq!(again["psbt"], p["psbt"]);
+
+        // Sent again, not signed again: the same transaction.
+        let sent = capture_broadcasts(&mut env);
+        let done = env.ok("payjoin_cancel", ids.clone());
+        let first = tried.lock().unwrap()[0].clone();
+        assert_eq!(sent.lock().unwrap()[0], first);
+        assert_eq!(done["txid"], json!(first.txid().to_string()));
+    }
+
+    #[test]
+    fn a_cancel_whose_answer_was_lost_is_found_in_the_history() {
+        let (mut env, id) = funded_env(&[100_000]);
+        let (s, _sent) = waiting_v2(&mut env, &id);
+        let ids = json!({ "wallet_id": id, "id": s["id"] });
+        preview(&mut env, &ids, None);
+        let tried = Arc::new(Mutex::new(Vec::new()));
+        let log = tried.clone();
+        env.state.payjoin_broadcast = Some(Arc::new(move |tx: &bdk::bitcoin::Transaction| {
+            log.lock().unwrap().push(tx.clone());
+            Err("electrum: connection reset".into())
+        }));
+        env.err("payjoin_cancel", ids.clone());
+        // It reached the network after all.
+        let void = tried.lock().unwrap()[0].clone();
+        record(&env, &void);
+        let s = env.ok("payjoin_step", ids);
+        assert_eq!(s["state"], json!("cancelled"), "{s}");
+        assert_eq!(s["txid"], json!(void.txid().to_string()));
+    }
+
+    #[test]
+    fn a_cancel_signed_elsewhere_must_be_the_previewed_one() {
+        let (mut env, id) = funded_env(&[100_000]);
+        let (s, sent) = waiting_v2(&mut env, &id);
+        let ids = json!({ "wallet_id": id, "id": s["id"] });
+        let p = preview(&mut env, &ids, None);
+
+        // Another PSBT, even signed by this wallet: refused.
+        fund(&env, &[30_000]);
+        let other = env.ok(
+            "build_unsigned_psbt",
+            json!({ "wallet_id": id, "address": s["address"], "amount_sats": 1_000, "fee_rate": 2.0 }),
+        );
+        let other = env.ok(
+            "sign_psbt",
+            json!({ "wallet_id": id, "psbt_base64": other }),
+        );
+        let mut params = ids.clone();
+        params["signed_psbt"] = json!(other);
+        let err = env.err("payjoin_cancel", params);
+        assert!(err.starts_with("PAYJOIN_INVALID_PSBT: "), "{err}");
+        assert!(sent.lock().unwrap().is_empty());
+        // The previewed one may be signed outside the session, not sent.
+        let signed = env.ok(
+            "sign_psbt",
+            json!({ "wallet_id": id, "psbt_base64": p["psbt"] }),
+        );
+        let err = env.err(
+            "broadcast_signed_psbt",
+            json!({ "wallet_id": id, "psbt_base64": signed }),
+        );
+        assert!(err.starts_with("PAYJOIN_RESERVED: "), "{err}");
+
+        let mut params = ids.clone();
+        params["signed_psbt"] = json!(signed);
+        let done = env.ok("payjoin_cancel", params);
+        let txs = sent.lock().unwrap().clone();
+        assert_eq!(txs.len(), 1);
+        assert_eq!(done["txid"], json!(txs[0].txid().to_string()));
+        let listed = env.ok("payjoin_list", json!({ "wallet_id": id }));
+        assert_eq!(listed[0]["state"], json!("cancelled"));
+    }
+
+    #[test]
+    fn a_cancelled_session_says_so_when_the_original_confirms_instead() {
+        let (mut env, id) = funded_env(&[100_000]);
+        let (s, _sent) = waiting_v2(&mut env, &id);
+        let ids = json!({ "wallet_id": id, "id": s["id"] });
+        preview(&mut env, &ids, None);
+        env.ok("payjoin_cancel", ids.clone());
+        let original = original_of(&env, &id, &s).extract_tx();
+        // Unconfirmed, the outbid Original changes nothing.
+        record(&env, &original);
+        let c = env.ok("payjoin_step", ids.clone());
+        assert_eq!(c["state"], json!("cancelled"), "{c}");
+        // Confirmed, it was paid after all.
+        record_at(&env, &original, Some(101));
+        let f = env.ok("payjoin_step", ids.clone());
+        assert_eq!(f["state"], json!("fallback"), "{f}");
+        assert_eq!(f["reason_code"], json!("original_seen"), "{f}");
+        assert_eq!(f["txid"], s["original_txid"]);
+        let err = env.err("payjoin_cancel", ids);
+        assert!(err.starts_with("PAYJOIN_STATE: "), "{err}");
+    }
 
     mod receive {
         use payjoin::send::v2::{PollingForProposal, Sender};

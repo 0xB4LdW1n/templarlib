@@ -19,6 +19,13 @@
 //! forget first read the wallet's history (`reconcile`): the Original or
 //! the payjoin found there settles the session without a broadcast.
 //!
+//! An exposed session can also be cancelled: `payjoin_cancel_preview`
+//! builds (and keeps) a transaction spending the Original's inputs back to
+//! this wallet at a fee that replaces the Original, and `payjoin_cancel`
+//! signs and broadcasts it (`cancelled`). It is a race the history settles:
+//! the Original or the payjoin confirmed instead makes the session
+//! `fallback` or `completed` after all.
+//!
 //! `payjoin_step` makes one network round. [`crate::TemplarLib::call`] runs
 //! that round outside the engine mutex ([`step_unlocked`]): the request is
 //! built under the lock, sent without it, and its answer read under the
@@ -40,8 +47,8 @@ use templar_core::bitcoin::payjoin::{
     self as pj, OriginalTerms, PrepareError, StepOutcome, ERR_PAYJOIN_AMOUNT, ERR_PAYJOIN_BUSY,
     ERR_PAYJOIN_INVALID_PSBT, ERR_PAYJOIN_INVALID_URI, ERR_PAYJOIN_NEEDS_SIGNED_PSBT,
     ERR_PAYJOIN_NOT_FOUND, ERR_PAYJOIN_NO_RELAY, ERR_PAYJOIN_ORIGINAL_EXPOSED,
-    ERR_PAYJOIN_RESERVED, ERR_PAYJOIN_STATE, REASON_EXPIRED, REASON_ORIGINAL_SEEN,
-    REASON_PROPOSAL_REJECTED, REASON_RECEIVER_CLOSED, REASON_RECEIVER_ERROR,
+    ERR_PAYJOIN_RESERVED, ERR_PAYJOIN_STATE, REASON_CANCELLED, REASON_EXPIRED,
+    REASON_ORIGINAL_SEEN, REASON_PROPOSAL_REJECTED, REASON_RECEIVER_CLOSED, REASON_RECEIVER_ERROR,
     REASON_SPENT_ELSEWHERE, REASON_TIMEOUT, REASON_USER,
 };
 use templar_core::bitcoin::psbt::check_input_utxos;
@@ -53,9 +60,10 @@ use crate::handlers::holds::BtcHolds;
 use crate::handlers::PAYJOIN_DIR;
 use crate::state::AppState;
 use crate::types::{
-    FallbackCause, ParseBitcoinUriParams, PayjoinFallbackParams, PayjoinFinishParams,
-    PayjoinIdParams, PayjoinIoDto, PayjoinOriginalDto, PayjoinProposalDto, PayjoinRelaysDto,
-    PayjoinSessionDto, PayjoinStartParams, PayjoinUriDto, PaymentUriDto,
+    FallbackCause, ParseBitcoinUriParams, PayjoinCancelParams, PayjoinCancelPreviewDto,
+    PayjoinCancelPreviewParams, PayjoinFallbackParams, PayjoinFinishParams, PayjoinIdParams,
+    PayjoinIoDto, PayjoinOriginalDto, PayjoinProposalDto, PayjoinRelaysDto, PayjoinSessionDto,
+    PayjoinStartParams, PayjoinUriDto, PaymentUriDto,
 };
 
 const CREATED: &str = "created";
@@ -65,6 +73,7 @@ const COMPLETED: &str = "completed";
 const FALLBACK: &str = "fallback";
 const FAILED: &str = "failed";
 const EXPIRED: &str = "expired";
+const CANCELLED: &str = "cancelled";
 
 const EXPIRED_REASON: &str = "the receiver's payjoin endpoint expired before its proposal came";
 
@@ -73,7 +82,7 @@ const FILE_FORMAT: u32 = 1;
 
 /// A transaction of the session was broadcast: its coins are free again.
 fn is_settled(state: &str) -> bool {
-    matches!(state, COMPLETED | FALLBACK)
+    matches!(state, COMPLETED | FALLBACK | CANCELLED)
 }
 
 pub(crate) fn tagged(tag: &str, text: impl std::fmt::Display) -> String {
@@ -164,6 +173,30 @@ struct SessionFile {
     /// wallet's own checks (the wallet was closed when it arrived).
     #[serde(default)]
     received_proposal: Option<String>,
+    /// The transaction that voids the Original, as `payjoin_cancel_preview`
+    /// built it.
+    #[serde(default)]
+    cancel: Option<CancelDraft>,
+    /// Every cancellation ever signed: any of them may be on the network,
+    /// and the history check recognises them.
+    #[serde(default)]
+    cancel_txids: Vec<String>,
+}
+
+/// A cancellation kept between `payjoin_cancel_preview` and
+/// `payjoin_cancel`.
+#[derive(Serialize, Deserialize, Clone)]
+struct CancelDraft {
+    /// Unsigned (base64), with the data a signer needs.
+    psbt: String,
+    /// Its signed size as built, vB.
+    vsize: u64,
+    /// The least fee it may pay.
+    min_fee_sats: u64,
+    /// Signed (consensus hex), once `payjoin_cancel` signed it: sent again
+    /// as is after a failed broadcast.
+    #[serde(default)]
+    signed_tx: Option<String>,
 }
 
 /// `<bitcoin data root>/payjoin/<wallet_id>`: per wallet, per network.
@@ -237,17 +270,17 @@ fn all_sessions(state: &AppState, wallet_id: &str) -> Result<Vec<SessionFile>, S
 // ── Reserved coins ───────────────────────────────────────────────────────────
 
 /// The coins a wallet's open payjoin sessions hold: the inputs of every
-/// Original whose session is neither `completed` nor `fallback` and has not
-/// been forgotten. Not frozen coins (the user's list is untouched): they
+/// Original whose session is not `completed`, `fallback` or `cancelled` and
+/// has not been forgotten. Not frozen coins (the user's list is untouched): they
 /// are left out of automatic selection and refused everywhere else
 /// (`PAYJOIN_RESERVED`), and released when the session settles.
 #[derive(Default)]
 pub(crate) struct Reservations {
     /// Outpoint (`txid:vout`) → id of the session that holds it.
     coins: BTreeMap<String, String>,
-    /// Unsigned txids of the proposals waiting for this wallet's
-    /// signatures (`proposal_ready`): signing one is the session's own
-    /// business.
+    /// Unsigned txids of the transactions a session waits to have signed
+    /// by this wallet — a `proposal_ready` proposal, a previewed
+    /// cancellation: signing one is the session's own business.
     proposals: BTreeSet<Txid>,
 }
 
@@ -282,6 +315,16 @@ impl Reservations {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
+        self.refuse_held_by_others(spent, None)
+    }
+
+    /// Refuses the first outpoint of `spent` held by a session other than
+    /// `own` (none: by any session).
+    fn refuse_held_by_others<I, S>(&self, spent: I, own: Option<&str>) -> Result<(), String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
         if self.coins.is_empty() {
             return Ok(());
         }
@@ -289,12 +332,12 @@ impl Reservations {
             let Some(op) = templar_core::canonical_outpoint(op.as_ref()) else {
                 continue;
             };
-            if let Some(id) = self.coins.get(&op) {
+            if let Some(id) = self.coins.get(&op).filter(|id| Some(id.as_str()) != own) {
                 return Err(tagged(
                     ERR_PAYJOIN_RESERVED,
                     format!(
                         "coin {op} is held by payjoin session {id}; it is released when that \
-                         session completes, falls back or is forgotten"
+                         session completes, falls back, is cancelled or is forgotten"
                     ),
                 ));
             }
@@ -349,6 +392,13 @@ pub(crate) fn reservations(state: &AppState, wallet_id: &str) -> Reservations {
         if file.session.state == PROPOSAL_READY {
             let proposal = file.session.proposal_psbt.as_deref().unwrap_or_default();
             if let Ok(p) = WalletManager::psbt_from_base64(proposal) {
+                out.proposals.insert(p.unsigned_tx.txid());
+            }
+        }
+        // A signer outside the engine may sign the previewed cancellation
+        // (sign_psbt, sign_psbt_hw); only payjoin_cancel broadcasts it.
+        if let Some(draft) = &file.cancel {
+            if let Ok(p) = WalletManager::psbt_from_base64(&draft.psbt) {
                 out.proposals.insert(p.unsigned_tx.txid());
             }
         }
@@ -685,6 +735,8 @@ pub fn start(state: &AppState, p: &PayjoinStartParams) -> Result<PayjoinSessionD
         relay_cursor: pj::random_cursor(),
         protocol: started.protocol,
         received_proposal: None,
+        cancel: None,
+        cancel_txids: Vec::new(),
     };
     save(&session_path(state, &wallet_id, &id)?, &mut file)?;
     eprintln!(
@@ -712,14 +764,18 @@ enum OnChain {
     /// Another transaction spends `coin`: neither the Original nor the
     /// payjoin can ever confirm.
     Elsewhere { coin: OutPoint, txid: String },
+    /// A cancellation of the session (`payjoin_cancel`), with its txid.
+    Cancel(String),
 }
 
-/// Reads [`OnChain`] for `file`. A history that cannot be read shows
-/// nothing. Several spenders (one may be a stale unconfirmed entry):
-/// confirmed first, then the Original, the payjoin, another.
-fn on_chain(btc: &WalletManager, file: &SessionFile) -> OnChain {
+/// Reads [`OnChain`] for `file`, and whether that transaction is
+/// confirmed. A history that cannot be read shows nothing. Several
+/// spenders (one may be a stale unconfirmed entry): confirmed first, then a
+/// cancellation (it outbids the Original), the Original, the payjoin,
+/// another.
+fn on_chain(btc: &WalletManager, file: &SessionFile) -> (OnChain, bool) {
     let Ok(original) = WalletManager::psbt_from_base64(&file.original_psbt) else {
-        return OnChain::Unseen;
+        return (OnChain::Unseen, false);
     };
     let coins: BTreeSet<OutPoint> = original
         .unsigned_tx
@@ -746,7 +802,9 @@ fn on_chain(btc: &WalletManager, file: &SessionFile) -> OnChain {
             continue;
         };
         let txid = tx.txid().to_string();
-        let found = if txid == file.session.original_txid {
+        let found = if file.cancel_txids.contains(&txid) {
+            (4, OnChain::Cancel(txid))
+        } else if txid == file.session.original_txid {
             (3, OnChain::Original)
         } else if proposal.as_ref().is_some_and(|p| *p == unsigned(&tx)) {
             (2, OnChain::Payjoin(txid))
@@ -764,7 +822,9 @@ fn on_chain(btc: &WalletManager, file: &SessionFile) -> OnChain {
             best = Some((rank, found.1));
         }
     }
-    best.map_or(OnChain::Unseen, |(_, found)| found)
+    best.map_or((OnChain::Unseen, false), |((confirmed, _), found)| {
+        (found, confirmed)
+    })
 }
 
 /// `tx` without its signatures: what a PSBT's `unsigned_tx` is.
@@ -778,16 +838,26 @@ pub(crate) fn unsigned(tx: &Transaction) -> Transaction {
 }
 
 /// Brings an open session in line with what the wallet's history shows:
-/// the Original there → `fallback`, the payjoin → `completed` (nothing is
-/// broadcast), a coin spent by another transaction → `failed`, with the
-/// reason. A settled session, or one the history says nothing about, is
-/// left as it is. Returns what the history shows.
+/// the Original there → `fallback`, the payjoin → `completed`, one of its
+/// cancellations → `cancelled` (nothing is broadcast), a coin spent by
+/// another transaction → `failed`, with the reason. A `cancelled` session
+/// becomes `fallback` or `completed` once the Original or the payjoin is
+/// confirmed instead: it was paid after all. Another settled session, or
+/// one the history says nothing about, is left as it is. Returns what the
+/// history shows.
 fn reconcile(btc: &WalletManager, path: &Path, file: &mut SessionFile) -> Result<OnChain, String> {
+    if file.session.state == CANCELLED {
+        return overturn_cancel(btc, path, file);
+    }
     if is_settled(&file.session.state) {
         return Ok(OnChain::Unseen);
     }
-    let found = on_chain(btc, file);
+    let (found, _) = on_chain(btc, file);
     match &found {
+        OnChain::Cancel(txid) => {
+            set_cause(&mut file.session, REASON_CANCELLED, cancelled_reason(txid));
+            settle(path, file, CANCELLED, txid.clone())?;
+        }
         OnChain::Unseen => {}
         OnChain::Original => {
             set_cause(
@@ -808,6 +878,43 @@ fn reconcile(btc: &WalletManager, path: &Path, file: &mut SessionFile) -> Result
         }
     }
     Ok(found)
+}
+
+/// A cancellation is a race, not a deletion: while it is unconfirmed the
+/// Original (outbid) or a payjoin may still win. Only a confirmed one
+/// overturns `cancelled`; an unconfirmed Original in the history is a
+/// stale entry the cancellation replaced.
+fn overturn_cancel(
+    btc: &WalletManager,
+    path: &Path,
+    file: &mut SessionFile,
+) -> Result<OnChain, String> {
+    let (found, confirmed) = on_chain(btc, file);
+    if !confirmed {
+        return Ok(found);
+    }
+    match &found {
+        OnChain::Original => {
+            file.session.reason_code = Some(REASON_ORIGINAL_SEEN.into());
+            file.session.reason = Some(
+                "the Original confirmed before the cancellation could replace it: the payment \
+                 went out"
+                    .into(),
+            );
+            settle(path, file, FALLBACK, file.session.original_txid.clone())?;
+        }
+        OnChain::Payjoin(txid) => {
+            file.session.reason_code = None;
+            file.session.reason = None;
+            settle(path, file, COMPLETED, txid.clone())?;
+        }
+        _ => {}
+    }
+    Ok(found)
+}
+
+fn cancelled_reason(txid: &str) -> String {
+    format!("cancelled: transaction {txid} spends the Original's coins back to this wallet")
 }
 
 /// The `reason` of a session whose `coin` another transaction spent.
@@ -1315,6 +1422,16 @@ pub fn fallback(state: &AppState, p: &PayjoinFallbackParams) -> Result<Value, St
             ))
         }
         FALLBACK => return Ok(serde_json::json!({ "txid": file.session.txid })),
+        CANCELLED => {
+            return Err(tagged(
+                ERR_PAYJOIN_STATE,
+                format!(
+                    "the payment was cancelled by transaction {}; the Original spends the same \
+                     coins",
+                    file.session.txid.as_deref().unwrap_or_default()
+                ),
+            ))
+        }
         _ => {}
     }
     if let OnChain::Elsewhere { coin, txid } = &found {
@@ -1341,6 +1458,268 @@ pub fn fallback(state: &AppState, p: &PayjoinFallbackParams) -> Result<Value, St
         None => {}
     }
     settle(&path, &mut file, FALLBACK, txid.clone())?;
+    Ok(serde_json::json!({ "txid": txid }))
+}
+
+// ── payjoin_cancel_preview / payjoin_cancel ──────────────────────────────────
+
+/// Refuses a cancellation of `file` (reconciled: `found`) unless its
+/// Original has left the device and may still confirm.
+fn cancellable(file: &SessionFile, found: &OnChain) -> Result<(), String> {
+    let state = file.session.state.as_str();
+    let refuse = |why: String| Err(tagged(ERR_PAYJOIN_STATE, why));
+    match state {
+        COMPLETED => refuse(format!(
+            "the payjoin {} was broadcast: the payment went out",
+            file.session.txid.as_deref().unwrap_or_default()
+        )),
+        FALLBACK => refuse(format!(
+            "the Original {} is on the network: the payment went out; its Activity row offers a \
+             cancel while it can still be replaced",
+            file.session.original_txid
+        )),
+        CANCELLED => refuse(format!(
+            "the session is already cancelled by transaction {}",
+            file.session.txid.as_deref().unwrap_or_default()
+        )),
+        _ if !file.session.original_exposed => refuse(
+            "the Original never left this device: payjoin_forget ends the session and frees its \
+             coins at no cost"
+                .into(),
+        ),
+        _ => match found {
+            OnChain::Elsewhere { coin, txid } => refuse(spent_elsewhere(coin, txid)),
+            _ => Ok(()),
+        },
+    }
+}
+
+/// Reads a session for a cancellation: wallet open, no round running,
+/// reconciled with the history.
+fn load_for_cancel<'a>(
+    state: &'a AppState,
+    wallet_id: &str,
+    id: &str,
+) -> Result<(&'a WalletManager, PathBuf, SessionFile, OnChain), String> {
+    let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
+    let path = session_path(state, wallet_id, id)?;
+    if state.payjoin_inflight.contains(id) {
+        return Err(tagged(
+            ERR_PAYJOIN_BUSY,
+            "a round of this session is still running",
+        ));
+    }
+    let mut file = load(&path)?;
+    let found = reconcile(btc, &path, &mut file)?;
+    Ok((btc, path, file, found))
+}
+
+/// What `draft` pays and returns, as the preview shows it.
+fn cancel_view(
+    btc: &WalletManager,
+    draft: &CancelDraft,
+) -> Result<PayjoinCancelPreviewDto, String> {
+    let psbt = WalletManager::psbt_from_base64(&draft.psbt).map_err(|e| e.to_string())?;
+    let spent = input_total(&psbt)?;
+    let back: u64 = psbt.unsigned_tx.output.iter().map(|o| o.value).sum();
+    let fee = spent
+        .checked_sub(back)
+        .ok_or("the cancellation pays out more than it spends")?;
+    let address = psbt
+        .unsigned_tx
+        .output
+        .first()
+        .and_then(|o| bdk::bitcoin::Address::from_script(&o.script_pubkey, btc.network()).ok())
+        .map(|a| a.to_string())
+        .unwrap_or_default();
+    let vsize = draft.vsize.max(1);
+    // Rounded up to the hundredth: passing it back builds at least the floor.
+    let min_fee_rate = (draft.min_fee_sats as f64 / vsize as f64 * 100.0).ceil() / 100.0;
+    Ok(PayjoinCancelPreviewDto {
+        fee_sats: fee as i64,
+        fee_rate: fee as f64 / vsize as f64,
+        min_fee_rate,
+        vsize: vsize as i64,
+        amount_sats: back as i64,
+        address,
+        inputs: psbt
+            .unsigned_tx
+            .input
+            .iter()
+            .map(|i| i.previous_output.to_string())
+            .collect(),
+        psbt: draft.psbt.clone(),
+        signed: draft.signed_tx.is_some(),
+    })
+}
+
+fn signed_cancel(draft: &CancelDraft) -> Result<Option<Transaction>, String> {
+    draft
+        .signed_tx
+        .as_deref()
+        .map(|hex| {
+            use bdk::bitcoin::hashes::hex::FromHex;
+            let bytes = Vec::<u8>::from_hex(hex)
+                .map_err(|e| format!("the kept cancellation is unreadable: {e}"))?;
+            bdk::bitcoin::consensus::deserialize::<Transaction>(&bytes)
+                .map_err(|e| format!("the kept cancellation is unreadable: {e}"))
+        })
+        .transpose()
+}
+
+/// Builds the transaction that voids an exposed Original — all its inputs,
+/// nothing else, to one unused internal address, at a fee that replaces it
+/// ([`WalletManager::create_void`]) — and keeps it for `payjoin_cancel`. A
+/// cancellation signed earlier is answered as is without `fee_rate`; with
+/// one, the new build must replace that one too.
+pub fn cancel_preview(
+    state: &AppState,
+    p: &PayjoinCancelPreviewParams,
+) -> Result<PayjoinCancelPreviewDto, String> {
+    let (btc, path, mut file, found) = load_for_cancel(state, &p.wallet_id, &p.id)?;
+    cancellable(&file, &found)?;
+    let original =
+        WalletManager::psbt_from_base64(&file.original_psbt).map_err(|e| e.to_string())?;
+    let inputs: Vec<String> = original
+        .unsigned_tx
+        .input
+        .iter()
+        .map(|i| i.previous_output.to_string())
+        .collect();
+    reservations(state, &p.wallet_id).refuse_held_by_others(&inputs, Some(&p.id))?;
+    let frozen = state.frozen_on(CoinChain::Bitcoin);
+
+    // What a new build must replace: the last signed cancellation, which
+    // may be on the network, else the Original.
+    let signed = match &file.cancel {
+        Some(draft) => signed_cancel(draft)?.map(|tx| (draft, tx)),
+        None => None,
+    };
+    let (replaced, replaced_fee) = match signed {
+        Some((draft, _)) if p.fee_rate.is_none() => {
+            let psbt = WalletManager::psbt_from_base64(&draft.psbt).map_err(|e| e.to_string())?;
+            refuse_frozen_inputs(&psbt, &frozen).map_err(|e| e.to_string())?;
+            return cancel_view(btc, draft);
+        }
+        Some((draft, tx)) => {
+            let view = cancel_view(btc, draft)?;
+            (tx, view.fee_sats as u64)
+        }
+        None => (
+            original.clone().extract_tx(),
+            file.session.original_fee_sats.max(0) as u64,
+        ),
+    };
+    let built = btc
+        .create_void(&replaced, replaced_fee, p.fee_rate, &frozen)
+        .map_err(|e| e.to_string())?;
+    let draft = CancelDraft {
+        psbt: WalletManager::psbt_to_base64(&built.psbt),
+        vsize: built.vsize as u64,
+        min_fee_sats: built.min_fee_sats,
+        signed_tx: None,
+    };
+    let view = cancel_view(btc, &draft)?;
+    file.cancel = Some(draft);
+    save(&path, &mut file)?;
+    Ok(view)
+}
+
+/// Signs the previewed cancellation (or takes it signed elsewhere, or the
+/// one signed before) and broadcasts it: the session is `cancelled` and its
+/// coins free. A failed broadcast leaves the session as it was, with
+/// `last_error`, the signed cancellation kept for the next try.
+pub fn cancel(state: &AppState, p: &PayjoinCancelParams) -> Result<Value, String> {
+    let (btc, path, mut file, found) = load_for_cancel(state, &p.wallet_id, &p.id)?;
+    if file.session.state == CANCELLED {
+        return Ok(serde_json::json!({ "txid": file.session.txid }));
+    }
+    cancellable(&file, &found)?;
+    let Some(mut draft) = file.cancel.clone() else {
+        return Err(tagged(
+            ERR_PAYJOIN_STATE,
+            "no cancellation was prepared: call payjoin_cancel_preview first",
+        ));
+    };
+    let built = WalletManager::psbt_from_base64(&draft.psbt).map_err(|e| e.to_string())?;
+    // Still exactly the Original's inputs (a session file is not trusted
+    // further than that), none held elsewhere or frozen since.
+    let original =
+        WalletManager::psbt_from_base64(&file.original_psbt).map_err(|e| e.to_string())?;
+    let coins = |tx: &Transaction| -> BTreeSet<OutPoint> {
+        tx.input.iter().map(|i| i.previous_output).collect()
+    };
+    if coins(&built.unsigned_tx) != coins(&original.unsigned_tx)
+        || built.unsigned_tx.input.len() != original.unsigned_tx.input.len()
+        || !built
+            .unsigned_tx
+            .output
+            .iter()
+            .all(|o| btc.is_mine(&o.script_pubkey))
+    {
+        return Err(tagged(
+            ERR_PAYJOIN_STATE,
+            "the kept cancellation does not spend the Original's coins back to this wallet: \
+             call payjoin_cancel_preview again",
+        ));
+    }
+    let inputs: Vec<String> = built
+        .unsigned_tx
+        .input
+        .iter()
+        .map(|i| i.previous_output.to_string())
+        .collect();
+    reservations(state, &p.wallet_id).refuse_held_by_others(&inputs, Some(&p.id))?;
+    let frozen = state.frozen_on(CoinChain::Bitcoin);
+    refuse_frozen_inputs(&built, &frozen).map_err(|e| e.to_string())?;
+
+    let tx = match (&p.signed_psbt, signed_cancel(&draft)?) {
+        (Some(b64), _) => {
+            let mut signed = WalletManager::psbt_from_base64(b64)
+                .map_err(|e| tagged(ERR_PAYJOIN_INVALID_PSBT, e))?;
+            if signed.unsigned_tx != built.unsigned_tx {
+                return Err(tagged(
+                    ERR_PAYJOIN_INVALID_PSBT,
+                    "the signed PSBT is not the previewed cancellation",
+                ));
+            }
+            refuse_frozen_inputs(&signed, &frozen).map_err(|e| e.to_string())?;
+            btc.finalize_external(&mut signed)
+                .map_err(|e| tagged(ERR_PAYJOIN_INVALID_PSBT, e))?
+        }
+        (None, Some(tx)) => tx,
+        (None, None) => {
+            let mut psbt = built.clone();
+            check_input_utxos(&psbt).map_err(|e| e.to_string())?;
+            let finalized = btc.sign(&mut psbt).map_err(|e| e.to_string())?;
+            if !finalized {
+                return Err(tagged(
+                    ERR_PAYJOIN_NEEDS_SIGNED_PSBT,
+                    "this wallet cannot sign alone: sign the preview's psbt and pass it as \
+                     signed_psbt",
+                ));
+            }
+            psbt.extract_tx()
+        }
+    };
+    if unsigned(&tx) != built.unsigned_tx {
+        return Err(tagged(
+            ERR_PAYJOIN_INVALID_PSBT,
+            "the signed transaction is not the previewed cancellation",
+        ));
+    }
+    // Kept before it leaves: a broadcast whose answer is lost is still
+    // recognised in the history, and a retry sends the same transaction.
+    let txid = tx.txid().to_string();
+    draft.signed_tx = Some(bdk::bitcoin::consensus::encode::serialize_hex(&tx));
+    file.cancel = Some(draft);
+    if !file.cancel_txids.contains(&txid) {
+        file.cancel_txids.push(txid.clone());
+    }
+    save(&path, &mut file)?;
+    broadcast(state, btc, &path, &mut file, tx)?;
+    set_cause(&mut file.session, REASON_CANCELLED, cancelled_reason(&txid));
+    settle(&path, &mut file, CANCELLED, txid.clone())?;
     Ok(serde_json::json!({ "txid": txid }))
 }
 
@@ -1374,9 +1753,9 @@ pub fn forget(state: &AppState, p: &PayjoinIdParams) -> Result<(), String> {
             ERR_PAYJOIN_ORIGINAL_EXPOSED,
             format!(
                 "the session is {} and its Original was sent to the receiver, who can \
-                 broadcast it at any time; end it with payjoin_finish or payjoin_fallback \
-                 (or forget it once the synced history shows one of its coins spent by \
-                 another transaction)",
+                 broadcast it at any time; end it with payjoin_finish, payjoin_fallback or \
+                 payjoin_cancel (or forget it once the synced history shows one of its coins \
+                 spent by another transaction)",
                 file.session.state
             ),
         ));

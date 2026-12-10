@@ -40,8 +40,8 @@ use crate::types::{
 };
 #[cfg(feature = "payjoin")]
 use crate::types::{
-    ParseBitcoinUriParams, PayjoinFallbackParams, PayjoinFinishParams, PayjoinIdParams,
-    PayjoinReceiveStartParams, PayjoinStartParams,
+    ParseBitcoinUriParams, PayjoinCancelParams, PayjoinCancelPreviewParams, PayjoinFallbackParams,
+    PayjoinFinishParams, PayjoinIdParams, PayjoinReceiveStartParams, PayjoinStartParams,
 };
 #[cfg(feature = "protocol")]
 use crate::types::{ProtocolCheckParams, ProtocolIsCheckParams};
@@ -694,6 +694,24 @@ fn try_dispatch(state: &mut AppState, method: &str, params: &Value) -> Result<Va
                 serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
             ensure_wallet_open(state, &p.wallet_id)?;
             payjoin::forget(state, &p).map(|_| Value::Null)
+        }
+
+        // Voids an Original the receiver may hold: preview (builds and
+        // keeps the transaction), then sign and broadcast it.
+        #[cfg(feature = "payjoin")]
+        "payjoin_cancel_preview" => {
+            let p: PayjoinCancelPreviewParams =
+                serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
+            ensure_wallet_open(state, &p.wallet_id)?;
+            payjoin::cancel_preview(state, &p).map(|v| serde_json::to_value(v).unwrap())
+        }
+
+        #[cfg(feature = "payjoin")]
+        "payjoin_cancel" => {
+            let p: PayjoinCancelParams =
+                serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
+            ensure_wallet_open(state, &p.wallet_id)?;
+            payjoin::cancel(state, &p)
         }
 
         // ── Payjoin receive (BIP 77) ─────────────────────────────────────────

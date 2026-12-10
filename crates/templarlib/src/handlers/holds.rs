@@ -128,7 +128,7 @@ impl BtcHolds {
         if self.frozen.is_empty() {
             format!(
                 "{text} — coins held by an open payjoin session are left out until it \
-                 completes, falls back or is forgotten"
+                 completes, falls back, is cancelled or is forgotten"
             )
         } else {
             format!("{text}; coins held by an open payjoin session are left out too")

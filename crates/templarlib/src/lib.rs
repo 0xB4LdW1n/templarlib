@@ -105,6 +105,10 @@ pub const METHODS: &[&str] = &[
     #[cfg(feature = "payjoin")]
     "payjoin_forget",
     #[cfg(feature = "payjoin")]
+    "payjoin_cancel_preview",
+    #[cfg(feature = "payjoin")]
+    "payjoin_cancel",
+    #[cfg(feature = "payjoin")]
     "payjoin_relays",
     #[cfg(feature = "payjoin")]
     "payjoin_receive_start",

@@ -1269,6 +1269,51 @@ pub struct PayjoinFallbackParams {
     pub cause: Option<FallbackCause>,
 }
 
+/// `payjoin_cancel_preview`.
+#[derive(Deserialize, Debug)]
+pub struct PayjoinCancelPreviewParams {
+    pub wallet_id: String,
+    pub id: String,
+    /// sat/vB; none = the least that replaces the Original.
+    #[serde(default)]
+    pub fee_rate: Option<f32>,
+}
+
+/// `payjoin_cancel`.
+#[derive(Deserialize, Debug)]
+pub struct PayjoinCancelParams {
+    pub wallet_id: String,
+    pub id: String,
+    /// The previewed cancellation signed elsewhere; none = sign with the
+    /// wallet's keys (or send the one already signed).
+    #[serde(default)]
+    pub signed_psbt: Option<String>,
+}
+
+/// `payjoin_cancel_preview`: the transaction that voids an exposed
+/// Original, kept for `payjoin_cancel`.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct PayjoinCancelPreviewDto {
+    /// What it pays the network.
+    pub fee_sats: i64,
+    /// `fee_sats` over `vsize`, sat/vB.
+    pub fee_rate: f64,
+    /// The least `fee_rate` it may pay, sat/vB.
+    pub min_fee_rate: f64,
+    /// Its signed size, vB.
+    pub vsize: i64,
+    /// What comes back to this wallet: the Original's inputs minus the fee.
+    pub amount_sats: i64,
+    /// The internal address it pays.
+    pub address: String,
+    /// The Original's inputs it spends (`txid:vout`).
+    pub inputs: Vec<String>,
+    /// Unsigned, for a signer outside the engine.
+    pub psbt: String,
+    /// A signed copy is kept: `payjoin_cancel` sends it again as is.
+    pub signed: bool,
+}
+
 #[derive(Deserialize, Debug)]
 pub struct PayjoinFinishParams {
     pub wallet_id: String,
@@ -1320,7 +1365,7 @@ pub struct PayjoinSessionDto {
     /// 1 (BIP 78) | 2 (BIP 77).
     pub version: u8,
     /// "created" | "waiting" | "proposal_ready" | "completed" | "fallback"
-    /// | "failed" | "expired".
+    /// | "failed" | "expired" | "cancelled".
     pub state: String,
     pub address: String,
     pub amount_sats: i64,
@@ -1337,8 +1382,8 @@ pub struct PayjoinSessionDto {
     /// with their data restored (state `proposal_ready` and later).
     pub proposal_psbt: Option<String>,
     pub proposal: Option<PayjoinProposalDto>,
-    /// The broadcast transaction: the payjoin (`completed`) or the
-    /// Original (`fallback`).
+    /// The broadcast transaction: the payjoin (`completed`), the Original
+    /// (`fallback`) or the cancellation (`cancelled`).
     pub txid: Option<String>,
     /// Why the last round did not get through (the session is unchanged).
     pub last_error: Option<String>,
@@ -1350,7 +1395,7 @@ pub struct PayjoinSessionDto {
     pub reason_code: Option<String>,
     /// The Original has left this device (a round was sent): the receiver
     /// may broadcast it at any time, so the session can no longer be
-    /// forgotten until it is `completed` or `fallback`.
+    /// forgotten until it is `completed`, `fallback` or `cancelled`.
     #[serde(default)]
     pub original_exposed: bool,
     /// Most the receiver may take from this wallet's change toward the fee
