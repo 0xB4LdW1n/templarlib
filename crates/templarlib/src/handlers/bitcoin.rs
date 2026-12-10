@@ -321,6 +321,10 @@ fn get_recent_activity(state: &AppState) -> Result<Vec<RecentActivityDto>, Strin
 /// newest transaction in the wallet to 1970 and buries it under years of
 /// history — the transaction the user just broadcast is the one they are
 /// looking for.
+/// Why a payjoin is never fee-bumped (`list_activity`, `preview_fee_bump`).
+const PAYJOIN_NO_FEE_BUMP: &str = "This transaction is a payjoin: it also spends the \
+     receiver's coin, so the wallet does not bump its fee (no RBF, cancel or CPFP)";
+
 /// Txids of the open wallet's completed payjoins (`TransactionDto::payjoin`).
 fn completed_payjoins(state: &AppState) -> std::collections::BTreeSet<String> {
     #[cfg(feature = "payjoin")]
@@ -417,9 +421,18 @@ pub fn list_transactions(state: &AppState) -> Result<Vec<TransactionDto>, String
                 .as_ref()
                 .map(|ct| tip.saturating_sub(ct.height) + 1)
                 .unwrap_or(0);
+            let txid = tx.txid.to_string();
+            let is_payjoin = payjoins.contains(&txid);
             let mut bump = (confirmations == 0)
                 .then(|| btc.fee_bump_capabilities(tx.txid, &left_out).ok())
                 .flatten();
+            // A payjoin spends the receiver's coin too: no replacement, and
+            // no child either (the owner's rule: no fee bump on a payjoin).
+            if let Some(b) = bump.as_mut().filter(|_| is_payjoin) {
+                b.can_rbf = false;
+                b.can_cancel = false;
+                b.can_cpfp = false;
+            }
             // Replacing a transaction an open payjoin's Original spends from
             // would take the reserved coin away.
             if let Some(b) = bump
@@ -433,6 +446,8 @@ pub fn list_transactions(state: &AppState) -> Result<Vec<TransactionDto>, String
             let technical_cancel = bump.as_ref().is_some_and(|b| b.can_cancel);
             let unavailable_reason = if confirmations > 0 {
                 None
+            } else if is_payjoin {
+                Some(PAYJOIN_NO_FEE_BUMP.to_string())
             } else if !can_authorize && (technical_speed || technical_cancel) {
                 signer_reason.clone()
             } else if !technical_speed && !technical_cancel {
@@ -440,9 +455,8 @@ pub fn list_transactions(state: &AppState) -> Result<Vec<TransactionDto>, String
             } else {
                 None
             };
-            let txid = tx.txid.to_string();
             result.push(TransactionDto {
-                payjoin: payjoins.contains(&txid),
+                payjoin: is_payjoin,
                 txid,
                 direction: direction.to_string(),
                 chain: "bitcoin".to_string(),
@@ -560,6 +574,9 @@ pub fn preview_fee_bump(
 ) -> Result<FeeBumpPreviewDto, String> {
     let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
     let txid = BitcoinTxid::from_str(txid).map_err(|e| format!("Invalid transaction id: {e}"))?;
+    if completed_payjoins(state).contains(&txid.to_string()) {
+        return Err(PAYJOIN_NO_FEE_BUMP.into());
+    }
     let holds = BtcHolds::of(state);
     let frozen = holds.left_out();
     let caps = btc

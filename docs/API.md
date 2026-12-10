@@ -809,6 +809,10 @@ fiat_estimate?, asset_id: string? (Liquid rows), metadata_source,
 payjoin: bool}]`. `payjoin` is true on the Bitcoin row of a transaction
 that is the final one of a `completed` payjoin session of this wallet
 ([`payjoin_finish`](#payjoin_finish)); false otherwise and on Liquid rows.
+A payjoin is never fee-bumped (it also spends the receiver's coin): its
+row has `can_rbf`, `can_cpfp` and `can_cancel` false and, while
+unconfirmed, `fee_bump_unavailable_reason` `This transaction is a
+payjoin: …`.
 Errors: the common ones.
 
 ### `get_balance_history`
@@ -946,7 +950,9 @@ effective_fee_rate: f64, total_fee_sats: int}`. Sign the PSBT with
 `sign_psbt`. Errors: `Invalid transaction id: …`; `This transaction cannot
 be sped up with RBF or CPFP`; the reason RBF / CPFP / cancel is not
 possible; `PAYJOIN_RESERVED` for an RBF or cancel of a transaction whose
-output an open payjoin session's Original spends.
+output an open payjoin session's Original spends; `This transaction is a
+payjoin: …` for any action on a completed payjoin (no RBF, cancel or
+CPFP).
 
 ### `build_unsigned_psbt`
 

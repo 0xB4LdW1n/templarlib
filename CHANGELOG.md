@@ -31,7 +31,10 @@ with 0, any release may change the method contract.
   `payjoin_relays {}` shows them for Settings: `{relays, source}`, origins
   in the configured order and `env` | `default`; offline, no wallet.
 - `list_activity` rows gain `payjoin: bool`, true for the final
-  transaction of a completed payjoin session.
+  transaction of a completed payjoin session. A payjoin is never
+  fee-bumped: its row has `can_rbf`, `can_cpfp` and `can_cancel` false
+  with a reason, and `preview_fee_bump` refuses it (`This transaction is
+  a payjoin: …`).
 - `preview_transaction` takes an optional `payjoin_uri` and then answers
   `payjoin_fee_allowance_sats`: the fee contribution `payjoin_start` would
   offer the receiver for that build, so it can be shown before any

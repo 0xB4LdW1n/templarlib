@@ -7405,6 +7405,64 @@ mod payjoin_send {
         assert!(sent.lock().unwrap().is_empty());
     }
 
+    // ── No fee bump on a payjoin ─────────────────────────────────────────
+
+    #[test]
+    fn a_payjoin_is_never_fee_bumped() {
+        let (mut env, id) = funded_env(&[100_000]);
+        let (s, sent) = ready_v1(&mut env, &id);
+        let done = env.ok("payjoin_finish", json!({ "wallet_id": id, "id": s["id"] }));
+        let payjoin = sent.lock().unwrap()[0].clone();
+        // In the mempool, as the next sync sees it: one input is the
+        // receiver's, and the change is a coin of this wallet a child could
+        // spend.
+        record(&env, &payjoin);
+        {
+            let btc = env.state.bitcoin.as_ref().unwrap();
+            let mut db = (*btc.wallet.database()).clone();
+            for (vout, out) in payjoin.output.iter().enumerate() {
+                if btc.is_mine(&out.script_pubkey) {
+                    db.set_utxo(&LocalUtxo {
+                        outpoint: bdk::bitcoin::OutPoint::new(payjoin.txid(), vout as u32),
+                        txout: out.clone(),
+                        keychain: KeychainKind::Internal,
+                        is_spent: false,
+                    })
+                    .unwrap();
+                }
+            }
+        }
+        let history = env.ok("list_activity", json!({ "wallet_id": id }));
+        let row = history
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["txid"] == done["txid"])
+            .expect("payjoin in history")
+            .clone();
+        assert_eq!(row["payjoin"], json!(true));
+        assert_eq!(row["confirmations"], json!(0));
+        for flag in ["can_rbf", "can_cpfp", "can_cancel"] {
+            assert_eq!(row[flag], json!(false), "{flag}: {row}");
+        }
+        let why = row["fee_bump_unavailable_reason"].as_str().unwrap();
+        assert!(why.contains("payjoin"), "{why}");
+
+        for (action, method) in [
+            ("speed_up", "auto"),
+            ("speed_up", "rbf"),
+            ("speed_up", "cpfp"),
+            ("cancel", "auto"),
+        ] {
+            let err = env.err(
+                "preview_fee_bump",
+                json!({ "wallet_id": id, "txid": done["txid"], "action": action,
+                        "method": method, "fee_rate": 5.0 }),
+            );
+            assert!(err.contains("payjoin"), "{action}/{method}: {err}");
+        }
+    }
+
     // ── Reason codes ─────────────────────────────────────────────────────
 
     #[test]
