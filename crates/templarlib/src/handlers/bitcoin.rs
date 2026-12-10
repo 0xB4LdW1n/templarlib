@@ -314,16 +314,11 @@ fn get_recent_activity(state: &AppState) -> Result<Vec<RecentActivityDto>, Strin
     Ok(items)
 }
 
-/// Newest first, with everything unconfirmed at the very top.
-///
-/// Both engines report no block time for an unconfirmed transaction, which
-/// arrives here as `timestamp: 0`. Sorting on that value alone dates the
-/// newest transaction in the wallet to 1970 and buries it under years of
-/// history — the transaction the user just broadcast is the one they are
-/// looking for.
-/// Why a payjoin is never fee-bumped (`list_activity`, `preview_fee_bump`).
-const PAYJOIN_NO_FEE_BUMP: &str = "This transaction is a payjoin: it also spends the \
-     receiver's coin, so the wallet does not bump its fee (no RBF, cancel or CPFP)";
+/// Why a payjoin is neither replaced nor cancelled (`list_activity`,
+/// `preview_fee_bump`): the wallet does not own every input. A child (CPFP)
+/// spending this wallet's change can still speed it up.
+const PAYJOIN_ONLY_CPFP: &str = "This transaction is a payjoin: it also spends the \
+     receiver's coin, so only a child transaction (CPFP) can speed it up";
 
 /// Txids of the open wallet's completed payjoins (`TransactionDto::payjoin`).
 fn completed_payjoins(state: &AppState) -> std::collections::BTreeSet<String> {
@@ -336,6 +331,13 @@ fn completed_payjoins(state: &AppState) -> std::collections::BTreeSet<String> {
     }
 }
 
+/// Newest first, with everything unconfirmed at the very top.
+///
+/// Both engines report no block time for an unconfirmed transaction, which
+/// arrives here as `timestamp: 0`. Sorting on that value alone dates the
+/// newest transaction in the wallet to 1970 and buries it under years of
+/// history — the transaction the user just broadcast is the one they are
+/// looking for.
 fn newest_first(a_ts: i64, a_conf: u32, b_ts: i64, b_conf: u32) -> std::cmp::Ordering {
     match (a_conf == 0, b_conf == 0) {
         (true, false) => std::cmp::Ordering::Less,
@@ -426,12 +428,11 @@ pub fn list_transactions(state: &AppState) -> Result<Vec<TransactionDto>, String
             let mut bump = (confirmations == 0)
                 .then(|| btc.fee_bump_capabilities(tx.txid, &left_out).ok())
                 .flatten();
-            // A payjoin spends the receiver's coin too: no replacement, and
-            // no child either (the owner's rule: no fee bump on a payjoin).
+            // A payjoin spends the receiver's coin too: never replaced or
+            // cancelled; a child spending our change follows the usual rule.
             if let Some(b) = bump.as_mut().filter(|_| is_payjoin) {
                 b.can_rbf = false;
                 b.can_cancel = false;
-                b.can_cpfp = false;
             }
             // Replacing a transaction an open payjoin's Original spends from
             // would take the reserved coin away.
@@ -446,10 +447,12 @@ pub fn list_transactions(state: &AppState) -> Result<Vec<TransactionDto>, String
             let technical_cancel = bump.as_ref().is_some_and(|b| b.can_cancel);
             let unavailable_reason = if confirmations > 0 {
                 None
-            } else if is_payjoin {
-                Some(PAYJOIN_NO_FEE_BUMP.to_string())
             } else if !can_authorize && (technical_speed || technical_cancel) {
                 signer_reason.clone()
+            } else if is_payjoin && !technical_speed {
+                Some(format!(
+                    "{PAYJOIN_ONLY_CPFP}, and no spendable output of this wallet is available"
+                ))
             } else if !technical_speed && !technical_cancel {
                 Some("No replaceable input or spendable child output is available".to_string())
             } else {
@@ -574,14 +577,19 @@ pub fn preview_fee_bump(
 ) -> Result<FeeBumpPreviewDto, String> {
     let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
     let txid = BitcoinTxid::from_str(txid).map_err(|e| format!("Invalid transaction id: {e}"))?;
-    if completed_payjoins(state).contains(&txid.to_string()) {
-        return Err(PAYJOIN_NO_FEE_BUMP.into());
+    let is_payjoin = completed_payjoins(state).contains(&txid.to_string());
+    if is_payjoin && (action == "cancel" || (action == "speed_up" && method == "rbf")) {
+        return Err(PAYJOIN_ONLY_CPFP.into());
     }
     let holds = BtcHolds::of(state);
     let frozen = holds.left_out();
-    let caps = btc
+    let mut caps = btc
         .fee_bump_capabilities(txid, &frozen)
         .map_err(|e| e.to_string())?;
+    if is_payjoin {
+        caps.can_rbf = false;
+        caps.can_cancel = false;
+    }
     let plan = match action {
         "cancel" => btc.create_rbf_cancel(txid, fee_rate, &frozen),
         "speed_up" => match method {

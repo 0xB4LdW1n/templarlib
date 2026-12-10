@@ -7408,30 +7408,42 @@ mod payjoin_send {
     // ── No fee bump on a payjoin ─────────────────────────────────────────
 
     #[test]
-    fn a_payjoin_is_never_fee_bumped() {
+    fn a_payjoin_can_be_sped_up_by_a_child_only() {
         let (mut env, id) = funded_env(&[100_000]);
         let (s, sent) = ready_v1(&mut env, &id);
         let done = env.ok("payjoin_finish", json!({ "wallet_id": id, "id": s["id"] }));
         let payjoin = sent.lock().unwrap()[0].clone();
-        // In the mempool, as the next sync sees it: one input is the
-        // receiver's, and the change is a coin of this wallet a child could
-        // spend.
-        record(&env, &payjoin);
-        {
+        // In the mempool, as the next sync sees it (with its fee, from the
+        // prevouts): one input is the receiver's, and the change is an
+        // ordinary coin of this wallet.
+        let change = {
             let btc = env.state.bitcoin.as_ref().unwrap();
             let mut db = (*btc.wallet.database()).clone();
-            for (vout, out) in payjoin.output.iter().enumerate() {
-                if btc.is_mine(&out.script_pubkey) {
-                    db.set_utxo(&LocalUtxo {
-                        outpoint: bdk::bitcoin::OutPoint::new(payjoin.txid(), vout as u32),
-                        txout: out.clone(),
-                        keychain: KeychainKind::Internal,
-                        is_spent: false,
-                    })
-                    .unwrap();
-                }
-            }
-        }
+            db.set_tx(&TransactionDetails {
+                transaction: Some(payjoin.clone()),
+                txid: payjoin.txid(),
+                received: 0,
+                sent: 0,
+                fee: Some(s["proposal"]["fee_sats"].as_u64().unwrap()),
+                confirmation_time: None,
+            })
+            .unwrap();
+            let (vout, out) = payjoin
+                .output
+                .iter()
+                .enumerate()
+                .find(|(_, o)| btc.is_mine(&o.script_pubkey))
+                .expect("change");
+            let outpoint = bdk::bitcoin::OutPoint::new(payjoin.txid(), vout as u32);
+            db.set_utxo(&LocalUtxo {
+                outpoint,
+                txout: out.clone(),
+                keychain: KeychainKind::Internal,
+                is_spent: false,
+            })
+            .unwrap();
+            outpoint.to_string()
+        };
         let history = env.ok("list_activity", json!({ "wallet_id": id }));
         let row = history
             .as_array()
@@ -7442,25 +7454,67 @@ mod payjoin_send {
             .clone();
         assert_eq!(row["payjoin"], json!(true));
         assert_eq!(row["confirmations"], json!(0));
-        for flag in ["can_rbf", "can_cpfp", "can_cancel"] {
-            assert_eq!(row[flag], json!(false), "{flag}: {row}");
-        }
-        let why = row["fee_bump_unavailable_reason"].as_str().unwrap();
-        assert!(why.contains("payjoin"), "{why}");
+        assert_eq!(row["can_rbf"], json!(false), "{row}");
+        assert_eq!(row["can_cancel"], json!(false), "{row}");
+        assert_eq!(row["can_cpfp"], json!(true), "{row}");
+        // As for any transaction a child can speed up: no reason.
+        assert!(row["fee_bump_unavailable_reason"].is_null(), "{row}");
 
-        for (action, method) in [
-            ("speed_up", "auto"),
-            ("speed_up", "rbf"),
-            ("speed_up", "cpfp"),
-            ("cancel", "auto"),
-        ] {
-            let err = env.err(
-                "preview_fee_bump",
-                json!({ "wallet_id": id, "txid": done["txid"], "action": action,
-                        "method": method, "fee_rate": 5.0 }),
+        // The session is completed: its coins are released, and the change
+        // is free for a child.
+        let utxos = env.ok("list_utxos", json!({ "wallet_id": id, "chain": "BTC" }));
+        assert!(utxos
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|u| u["reserved"] == json!(false)));
+        let bump = |action: &str, method: &str| {
+            json!({ "wallet_id": id, "txid": done["txid"], "action": action,
+                    "method": method, "fee_rate": 5.0 })
+        };
+        for method in ["auto", "cpfp"] {
+            let child = env.ok("preview_fee_bump", bump("speed_up", method));
+            assert_eq!(child["method"], json!("cpfp"), "{method}: {child}");
+            let psbt =
+                WalletManager::psbt_from_base64(child["psbt_base64"].as_str().unwrap()).unwrap();
+            assert!(
+                psbt.unsigned_tx
+                    .input
+                    .iter()
+                    .any(|i| i.previous_output.to_string() == change),
+                "the child spends the payjoin's change"
             );
-            assert!(err.contains("payjoin"), "{action}/{method}: {err}");
         }
+        for (action, method) in [("speed_up", "rbf"), ("cancel", "auto")] {
+            let err = env.err("preview_fee_bump", bump(action, method));
+            assert!(
+                err.contains("payjoin") && err.contains("only a child transaction (CPFP)"),
+                "{action}/{method}: {err}"
+            );
+        }
+
+        // Without a spendable output of ours, nothing can speed it up, and
+        // the reason says why.
+        {
+            let btc = env.state.bitcoin.as_ref().unwrap();
+            let mut db = (*btc.wallet.database()).clone();
+            let mut spent = btc
+                .own_utxo(&bdk::bitcoin::OutPoint::from_str(&change).unwrap())
+                .unwrap();
+            spent.is_spent = true;
+            db.set_utxo(&spent).unwrap();
+        }
+        let history = env.ok("list_activity", json!({ "wallet_id": id }));
+        let row = history
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["txid"] == done["txid"])
+            .unwrap()
+            .clone();
+        assert_eq!(row["can_cpfp"], json!(false), "{row}");
+        let why = row["fee_bump_unavailable_reason"].as_str().unwrap();
+        assert!(why.contains("payjoin") && why.contains("CPFP"), "{why}");
     }
 
     // ── Reason codes ─────────────────────────────────────────────────────
