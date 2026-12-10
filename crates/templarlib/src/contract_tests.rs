@@ -8346,7 +8346,13 @@ mod payjoin_send {
         mine();
         a.wait_balance("BTC", "sender funded", |x| x == 200_000);
 
-        let s = a.ok("payjoin_start", json!({ "uri": uri, "fee_rate": 2.0 }));
+        // A link without an amount is paid 50 000 sats.
+        let parsed = a.ok("parse_bitcoin_uri", json!({ "uri": uri }));
+        let mut start = json!({ "uri": uri, "fee_rate": 2.0 });
+        if parsed["amount_sats"].is_null() {
+            start["amount_sats"] = json!(50_000);
+        }
+        let s = a.ok("payjoin_start", start);
         let amount = s["amount_sats"].as_i64().unwrap();
         let ids = json!({ "id": s["id"] });
         // Each step waits up to 30 s at the directory.
