@@ -10,12 +10,13 @@ contract: [docs/API.md](docs/API.md).
 BDK 0.30 keeps `RefCell`s inside its wallet. While a sync runs, no other
 method may touch the same wallet. The whole engine therefore sits behind one
 `Mutex<AppState>` (`crates/templarlib/src/lib.rs`), and every call holds it
-for its full duration, with one named exception: `payjoin_step` builds its
-request and applies the answer under the lock, and sends the request without
-it (no wallet access, no `AppState`, no thread while unlocked; see
+for its full duration, with two named exceptions of one shape: `payjoin_step`
+and `payjoin_receive_step` build their request and apply the answer under the
+lock, and send the request without it (no wallet access, no `AppState`, no
+thread while unlocked; a received Original is checked under the lock; see
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#payjoin-rounds-and-the-lock),
-"Payjoin rounds and the lock"). It is the only exception; a new one needs the
-owner's decision.
+"Payjoin rounds and the lock"). They are the only exceptions; a new one needs
+the owner's decision.
 
 - Never call into a `WalletManager` outside `TemplarLib::call`, and never
   hand a reference to `AppState`, a `WalletManager` or a
@@ -91,7 +92,9 @@ someone else. A new spend or sign path must do both.
 
 - On Bitcoin, builders and signers take `BtcHolds`
   (`crates/templarlib/src/handlers/holds.rs`): the frozen coins plus the
-  coins reserved by open payjoin sessions (`PAYJOIN_RESERVED`). A new
+  coins reserved by open payjoin sessions (`PAYJOIN_RESERVED`), and the coin
+  a payjoin receive session adds while it is `request_ready` or
+  `proposal_sent`. A new
   Bitcoin spend or sign path must use `BtcHolds`, not `frozen_on` alone.
 
 ## 6. Test networks only
@@ -143,8 +146,9 @@ cargo clippy --locked -p templarlib --no-default-features --all-targets -- -D wa
 - `protocol` off: `liquid::protocol` and the three methods
   `get_protocol_escrow_xpub`, `protocol_check_pset`,
   `protocol_is_check_pset` are **absent** from `METHODS` and from dispatch.
-- `payjoin` off: the `payjoin` crate, `bitcoin::payjoin`, and the methods
-  `parse_bitcoin_uri` and `payjoin_*` are **absent** from `METHODS` and from
+- `payjoin` off: the `payjoin` crate, `bitcoin::payjoin`,
+  `bitcoin::payjoin_receive`, and the methods `parse_bitcoin_uri`,
+  `payjoin_*` and `payjoin_receive_*` are **absent** from `METHODS` and from
   dispatch.
 - Gate a feature's method name in `METHODS`, its dispatch arm, its
   handler and its tests together; only the plain DTOs in `types.rs` may
@@ -168,7 +172,7 @@ decode these shapes by key name.
   `PAYJOIN_WRONG_NETWORK`, `PAYJOIN_AMOUNT`, `PAYJOIN_NEEDS_SIGNED_PSBT`,
   `PAYJOIN_INVALID_PSBT`, `PAYJOIN_NOT_FOUND`, `PAYJOIN_STATE`,
   `PAYJOIN_BUSY`, `PAYJOIN_NO_RELAY`, `PAYJOIN_ORIGINAL_EXPOSED`,
-  `PAYJOIN_RESERVED`) are matched by hosts. Keep the tag; the text after it may change.
+  `PAYJOIN_RESERVED`, `PAYJOIN_UNREACHABLE`, `PAYJOIN_UNSUPPORTED_WALLET`) are matched by hosts. Keep the tag; the text after it may change.
 - `version` answers before the startup-error gate; every other method fails
   with the startup error when the data directory is locked by another
   process or the registry is unreadable. Keep both.
@@ -190,8 +194,9 @@ put in an error message or in a panic message:
   signatures and proof PSETs;
 - whole responses of `get_mnemonic`, `get_private_key`, `export_vault_key`
   and `verify_backup` parameters;
-- a payjoin `pj` URL (its path and fragment carry the receiver's mailbox
-  and keys), a PSBT, or a payjoin session file.
+- a payjoin `pj` URL or a receive session's `uri` (its path and fragment
+  carry the mailbox and keys), a PSBT, or a payjoin session file, send or
+  receive (a receive file holds the mailbox's HPKE secret key).
 
 Logging a data directory path, a network name, a wallet count or a txid is
 fine.
