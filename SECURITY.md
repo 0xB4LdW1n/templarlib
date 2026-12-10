@@ -79,7 +79,7 @@ parties the user does not control. What each one learns:
   once the Original has left the device the session is not over until
   one of the two transactions is broadcast: `payjoin_forget` is refused
   (`PAYJOIN_ORIGINAL_EXPOSED`) until the session is `completed` or
-  `fallback`.
+  `fallback`, or another transaction has spent its coins.
 - **A v1 receiver's endpoint** (`pj=`, HTTPS or `.onion` only) sees the
   sender's IP address and the Original in the clear inside TLS.
 - **A v2 OHTTP relay** sees the sender's IP address and which directory
@@ -103,13 +103,18 @@ transaction of the wallet may spend them (`PAYJOIN_RESERVED`), so a
 receiver that broadcasts the Original late never meets a double spend
 from the sender's side. They are released only when the session is
 `completed` or `fallback`, or forgotten before the Original left the
-device. A v2 session forgotten after its Original was posted would leave
+device (or after another transaction spent them, below). A v2 session forgotten after its Original was posted would leave
 the receiver holding a fully signed Original that it can broadcast at any
 time (inherent to BIP 77 and BIP 78) while the wallet believed the coins
 free; releasing them then is unsafe, which is why `payjoin_forget`
-refuses it (`PAYJOIN_ORIGINAL_EXPOSED`) and the only exits are
-`payjoin_finish` and `payjoin_fallback`. A session file that cannot be
-read holds nothing (it is skipped and logged).
+refuses it (`PAYJOIN_ORIGINAL_EXPOSED`) and the exits are
+`payjoin_finish` and `payjoin_fallback`. The one other way out is when
+the wallet's synced history shows a coin of the Original spent by a transaction that is
+neither the Original nor the payjoin: neither can confirm then, and the
+coins are spent anyway. The same history check records a session as
+`fallback` or `completed` when the Original or the payjoin is already
+there, without broadcasting. A session file that cannot be read holds
+nothing (it is skipped and logged).
 
 **The fallback guarantee.** `payjoin_start` signs and stores the
 Original before anything is sent, and keeps it until the session settles.

@@ -1006,7 +1006,7 @@ Every wallet kind can pay this way. A wallet that cannot sign alone
 | `PAYJOIN_STATE` | The session's state does not allow the call (see the table below). |
 | `PAYJOIN_BUSY` | A round of this session is still running. |
 | `PAYJOIN_NO_RELAY` | v2: no OHTTP relay is configured outside the directory's own domain. |
-| `PAYJOIN_ORIGINAL_EXPOSED` | `payjoin_forget` after the Original was sent and before either transaction was broadcast. |
+| `PAYJOIN_ORIGINAL_EXPOSED` | `payjoin_forget` after the Original was sent, before either transaction was broadcast, and while no other transaction in the history spends its coins. |
 | `PAYJOIN_RESERVED` | A coin an open session holds, picked by hand, named by a PSBT, or under a transaction being replaced ([Reserved coins](#reserved-coins)). |
 
 **PayjoinSession** (`PayjoinSessionDto`): `id: string`, `version: 1 | 2`,
@@ -1042,8 +1042,45 @@ wallet's coin, an output that pays this wallet).
 | `proposal_ready` | a proposal passed every check | no-op | signs, broadcasts | broadcasts the Original | `PAYJOIN_ORIGINAL_EXPOSED` |
 | `completed` | the payjoin was broadcast | no-op | answers its `txid` | `PAYJOIN_STATE` | yes |
 | `fallback` | the Original was broadcast | no-op | `PAYJOIN_STATE` | answers its `txid` | yes |
-| `failed` | the receiver refused or sent a proposal that failed a check | no-op | `PAYJOIN_STATE` | broadcasts the Original | only if never sent |
+| `failed` | the receiver refused or sent a proposal that failed a check; or a coin of the Original was spent by another transaction | no-op | `PAYJOIN_STATE` | broadcasts the Original (spent elsewhere: `PAYJOIN_STATE`) | if never sent, or spent elsewhere |
 | `expired` | v2: the receiver's expiry passed before its proposal came | no-op | `PAYJOIN_STATE` | broadcasts the Original | only if never sent |
+
+Each row is the state *after* the history check below; `step`,
+`finish`, `fallback` and `forget` run it first.
+
+### How a session ends
+
+Only this wallet can sign for the Original's coins, so the wallet's own
+history (as of its last sync, `sync_wallet`) says how a session ended
+even when an answer was lost: a transaction spending one of those coins
+is the Original, the payjoin (the session's `proposal_psbt`, signed), or
+another transaction of this wallet. `payjoin_step`, `payjoin_finish`,
+`payjoin_fallback` and `payjoin_forget` look first, on any session that
+is neither `completed` nor `fallback`, and record what they find without
+broadcasting anything:
+
+| The history shows | The session becomes | Then `step` | `finish` | `fallback` | `forget` |
+|---|---|---|---|---|---|
+| nothing | (unchanged) | as in the table above | as above | as above | as above |
+| the Original | `fallback`, `txid` = `original_txid` | no-op | `PAYJOIN_STATE` (it is a fallback) | answers that `txid` | yes |
+| the payjoin | `completed`, `txid` = the payjoin's | no-op | answers that `txid` | `PAYJOIN_STATE` | yes |
+| another transaction spending a coin of the Original | `failed`, `reason` names the coin and the txid | no-op | `PAYJOIN_STATE` | `PAYJOIN_STATE` | yes: neither the payjoin nor the Original can ever confirm |
+
+When several transactions spend those coins (a mempool entry the last
+sync has not dropped yet), a confirmed one wins, then the Original, the
+payjoin, another. The ways out, in short:
+
+- **The payjoin goes out**: `payjoin_finish` → `completed`. If its answer
+  was lost, `payjoin_finish` again: the node's "already known" counts as
+  success, and once synced the history settles it without a broadcast.
+- **The Original goes out**: `payjoin_fallback` (the app after 60 s), or
+  the receiver broadcasts it; either way `fallback`.
+- **Neither can**: another transaction took a coin; once the history
+  shows it, `payjoin_forget`.
+- **Nothing was sent yet** (`original_exposed: false`): `payjoin_forget`.
+
+Until one of these, the session holds its coins and
+`payjoin_forget` answers `PAYJOIN_ORIGINAL_EXPOSED`.
 
 ### Reserved coins
 
@@ -1057,8 +1094,9 @@ transaction of this wallet may spend them.
 | `created`, `waiting`, `proposal_ready`, `failed`, `expired` | `completed`, `fallback`, and a forgotten session |
 
 `failed` and `expired` hold their coins because the receiver may already
-have the Original; they end with `payjoin_fallback` (broadcast it) or, if
-the Original was never sent, `payjoin_forget`. A reserved coin is not a
+have the Original; they end with `payjoin_fallback` (broadcast it) or,
+if the Original was never sent or another transaction spent its coins,
+`payjoin_forget` ([How a session ends](#how-a-session-ends)). A reserved coin is not a
 frozen coin: the frozen list is untouched, `list_utxos` shows `reserved`
 beside `state`, and nothing needs undoing by hand.
 
@@ -1160,6 +1198,10 @@ yet").
 - Past `expires_at` (v2): `expired`, without any round.
 - `proposal_ready` and the final states: the session as it is, nothing
   sent.
+- Before any of these, the history check ([How a session
+  ends](#how-a-session-ends)): the Original, the payjoin or another
+  spender of its coins in the wallet's history settles the session
+  without a round.
 
 A round that does not get through (unreachable, timeout, a 5xx or 429,
 a relay error) leaves the session as it was with `last_error` set; the
@@ -1190,13 +1232,15 @@ unsigned, with their UTXO and derivation data restored for a hardware or
 air-gap signer (`sign_psbt` and `sign_psbt_hw` accept it). A
 `signed_psbt` must be that same transaction. Frozen coins are refused. On
 a `completed` session it answers the same `txid` again without
-broadcasting.
+broadcasting; so it does when the wallet's history already has the
+payjoin (a broadcast whose answer was lost), recording `completed`.
 
 Returns: `{txid}`. Errors: `PAYJOIN_STATE` (not `proposal_ready`; or the
-wallet's history already has the Original, which the receiver may
-broadcast: record it with `payjoin_fallback`),
-`PAYJOIN_NEEDS_SIGNED_PSBT`, `PAYJOIN_INVALID_PSBT`, broadcast errors
-(the session keeps its state and `last_error`; retry).
+wallet's history has the Original, which the receiver may broadcast
+while the proposal waits for signatures: the session is then recorded as
+`fallback`; or another transaction spent a coin of the Original),
+`PAYJOIN_BUSY`, `PAYJOIN_NEEDS_SIGNED_PSBT`, `PAYJOIN_INVALID_PSBT`,
+broadcast errors (the session keeps its state and `last_error`; retry).
 
 ### `payjoin_fallback`
 
@@ -1212,8 +1256,10 @@ session it answers the same `txid` again.
 | `wallet_id` | string | yes |
 | `id` | string | yes |
 
-Returns: `{txid}`. Errors: `PAYJOIN_STATE` (`completed`), a coin of the
-Original frozen since, broadcast errors (state kept, `last_error` set).
+Returns: `{txid}`. Errors: `PAYJOIN_STATE` (`completed`, including a
+payjoin the history shows; or a coin of the Original spent by another
+transaction), a coin of the Original frozen since, broadcast errors
+(state kept, `last_error` set).
 
 ### `payjoin_relays`
 
@@ -1243,12 +1289,14 @@ Returns: `[PayjoinSession]`.
 ### `payjoin_forget`
 
 **[payjoin]**, *opens*. Delete a session's record and release its
-coins. Allowed before the
-Original has left this device (`original_exposed: false`) and once a
-transaction was broadcast (`completed`, `fallback`). In between it is
-refused with `PAYJOIN_ORIGINAL_EXPOSED`: the receiver holds a fully
-signed Original it can broadcast at any time, so the session ends only
-with `payjoin_finish` or `payjoin_fallback`.
+coins. Allowed before the Original has left this device
+(`original_exposed: false`), once a transaction was broadcast
+(`completed`, `fallback`, including what the history check records), and
+when the wallet's synced history shows a coin of the Original spent by a
+transaction that is neither the Original nor the payjoin: neither can
+ever confirm. Otherwise it is refused with `PAYJOIN_ORIGINAL_EXPOSED`:
+the receiver holds a fully signed Original it can broadcast at any time,
+so the session ends only with `payjoin_finish` or `payjoin_fallback`.
 
 | Param | Type | Req. |
 |---|---|---|

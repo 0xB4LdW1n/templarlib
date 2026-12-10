@@ -13,8 +13,11 @@
 //! forgotten: no other transaction may spend them while the receiver may
 //! still broadcast the Original or its payjoin. A session can be forgotten
 //! before its Original leaves the device, or once one of the two
-//! transactions was broadcast; in between the only exits are
-//! `payjoin_finish` and `payjoin_fallback` (`PAYJOIN_ORIGINAL_EXPOSED`).
+//! transactions was broadcast; in between the exits are `payjoin_finish`
+//! and `payjoin_fallback` (`PAYJOIN_ORIGINAL_EXPOSED`), unless another
+//! transaction spent a coin of the Original. Step, finish, fallback and
+//! forget first read the wallet's history (`reconcile`): the Original or
+//! the payjoin found there settles the session without a broadcast.
 //!
 //! `payjoin_step` makes one network round. [`crate::TemplarLib::call`] runs
 //! that round outside the engine mutex ([`step_unlocked`]): the request is
@@ -651,6 +654,146 @@ pub fn start(state: &AppState, p: &PayjoinStartParams) -> Result<PayjoinSessionD
     Ok(file.session)
 }
 
+// ── What the chain already shows ─────────────────────────────────────────────
+
+/// What the wallet's history (as of its last sync) shows of a session's
+/// coins. Only this wallet can sign for them, so a transaction spending
+/// one is the Original, the payjoin, or another transaction of ours.
+#[derive(Debug, PartialEq)]
+enum OnChain {
+    /// No transaction of the history spends a coin of the Original.
+    Unseen,
+    /// The Original (the receiver, or a fallback whose answer was lost,
+    /// broadcast it).
+    Original,
+    /// The payjoin: the session's proposal (`proposal_ready`), signed, with
+    /// its txid.
+    Payjoin(String),
+    /// Another transaction spends `coin`: neither the Original nor the
+    /// payjoin can ever confirm.
+    Elsewhere { coin: OutPoint, txid: String },
+}
+
+/// Reads [`OnChain`] for `file`. A history that cannot be read shows
+/// nothing. Several spenders (one may be a stale unconfirmed entry):
+/// confirmed first, then the Original, the payjoin, another.
+fn on_chain(btc: &WalletManager, file: &SessionFile) -> OnChain {
+    let Ok(original) = WalletManager::psbt_from_base64(&file.original_psbt) else {
+        return OnChain::Unseen;
+    };
+    let coins: BTreeSet<OutPoint> = original
+        .unsigned_tx
+        .input
+        .iter()
+        .map(|i| i.previous_output)
+        .collect();
+    let proposal = file
+        .session
+        .proposal_psbt
+        .as_deref()
+        .and_then(|p| WalletManager::psbt_from_base64(p).ok())
+        .map(|p| p.unsigned_tx);
+    let spenders = btc.spenders_of(&coins).unwrap_or_else(|e| {
+        eprintln!(
+            "[payjoin] session {}: history unreadable ({e})",
+            file.session.id
+        );
+        Vec::new()
+    });
+    let mut best: Option<((bool, u8), OnChain)> = None;
+    for details in spenders {
+        let Some(tx) = details.transaction else {
+            continue;
+        };
+        let txid = tx.txid().to_string();
+        let found = if txid == file.session.original_txid {
+            (3, OnChain::Original)
+        } else if proposal.as_ref().is_some_and(|p| *p == unsigned(&tx)) {
+            (2, OnChain::Payjoin(txid))
+        } else {
+            let coin = tx
+                .input
+                .iter()
+                .map(|i| i.previous_output)
+                .find(|op| coins.contains(op))
+                .unwrap_or_default();
+            (1, OnChain::Elsewhere { coin, txid })
+        };
+        let rank = (details.confirmation_time.is_some(), found.0);
+        if best.as_ref().is_none_or(|(r, _)| rank > *r) {
+            best = Some((rank, found.1));
+        }
+    }
+    best.map_or(OnChain::Unseen, |(_, found)| found)
+}
+
+/// `tx` without its signatures: what a PSBT's `unsigned_tx` is.
+fn unsigned(tx: &Transaction) -> Transaction {
+    let mut tx = tx.clone();
+    for input in &mut tx.input {
+        input.script_sig = Default::default();
+        input.witness = Default::default();
+    }
+    tx
+}
+
+/// Brings an open session in line with what the wallet's history shows:
+/// the Original there → `fallback`, the payjoin → `completed` (nothing is
+/// broadcast), a coin spent by another transaction → `failed`, with the
+/// reason. A settled session, or one the history says nothing about, is
+/// left as it is. Returns what the history shows.
+fn reconcile(btc: &WalletManager, path: &Path, file: &mut SessionFile) -> Result<OnChain, String> {
+    if is_settled(&file.session.state) {
+        return Ok(OnChain::Unseen);
+    }
+    let found = on_chain(btc, file);
+    match &found {
+        OnChain::Unseen => {}
+        OnChain::Original => {
+            settle(path, file, FALLBACK, file.session.original_txid.clone())?;
+        }
+        OnChain::Payjoin(txid) => settle(path, file, COMPLETED, txid.clone())?,
+        OnChain::Elsewhere { coin, txid } => {
+            let why = spent_elsewhere(coin, txid);
+            if file.session.state != FAILED || file.session.reason.as_deref() != Some(&why) {
+                close(path, file, FAILED, &why)?;
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The `reason` of a session whose `coin` another transaction spent.
+fn spent_elsewhere(coin: &OutPoint, txid: &str) -> String {
+    format!(
+        "coin {coin} of the Original was spent by transaction {txid}: neither the payjoin nor \
+         the Original can confirm; payjoin_forget removes the session"
+    )
+}
+
+/// Records the broadcast transaction of a settled session.
+fn settle(path: &Path, file: &mut SessionFile, state: &str, txid: String) -> Result<(), String> {
+    file.session.state = state.into();
+    file.session.txid = Some(txid);
+    file.session.last_error = None;
+    file.received_proposal = None;
+    save(path, file)?;
+    eprintln!(
+        "[payjoin] session {} {state}: {}",
+        file.session.id,
+        file.session.txid.as_deref().unwrap_or_default()
+    );
+    Ok(())
+}
+
+/// The open wallet, when it is `file`'s.
+fn wallet_of<'a>(state: &'a AppState, file: &SessionFile) -> Option<&'a WalletManager> {
+    state
+        .bitcoin
+        .as_ref()
+        .filter(|_| state.active_wallet_id.as_deref() == Some(file.wallet_id.as_str()))
+}
+
 // ── payjoin_step ─────────────────────────────────────────────────────────────
 
 /// A round built under the lock, to be sent outside it.
@@ -678,6 +821,9 @@ pub(crate) fn begin_step(state: &mut AppState, p: &PayjoinIdParams) -> Result<Be
         ));
     }
     let mut file = load(&path)?;
+    if let Some(btc) = wallet_of(state, &file) {
+        reconcile(btc, &path, &mut file)?;
+    }
     if !matches!(file.session.state.as_str(), CREATED | WAITING) {
         return Ok(Begin::Done(file.session));
     }
@@ -962,14 +1108,6 @@ fn already_broadcast(error: &str) -> bool {
     .any(|s| e.contains(s))
 }
 
-/// The wallet's history has `txid`: the transaction reached the network,
-/// whoever sent it (as far as the last sync knows).
-fn wallet_knows(btc: &WalletManager, txid: &str) -> bool {
-    btc.list_transactions()
-        .map(|txs| txs.iter().any(|t| t.txid.to_string() == txid))
-        .unwrap_or(false)
-}
-
 /// Broadcasts `tx`; on failure records the error in the session.
 fn broadcast(
     state: &AppState,
@@ -1000,23 +1138,33 @@ pub fn finish(state: &AppState, p: &PayjoinFinishParams) -> Result<Value, String
         ));
     }
     let mut file = load(&path)?;
+    // The payjoin already in the history (a broadcast whose answer was
+    // lost) completes the session; the Original there (the receiver broadcast
+    // it while the proposal waited for signatures) makes it a fallback.
+    reconcile(btc, &path, &mut file)?;
     match file.session.state.as_str() {
         PROPOSAL_READY => {}
         COMPLETED => return Ok(serde_json::json!({ "txid": file.session.txid })),
+        FALLBACK => {
+            return Err(tagged(
+                ERR_PAYJOIN_STATE,
+                format!(
+                    "the Original is on the network ({}): the session is fallback",
+                    file.session.original_txid
+                ),
+            ))
+        }
         other => {
             return Err(tagged(
                 ERR_PAYJOIN_STATE,
-                format!("the session is {other}; finishing needs a proposal_ready session"),
+                match &file.session.reason {
+                    Some(why) => format!("the session is {other}: {why}"),
+                    None => {
+                        format!("the session is {other}; finishing needs a proposal_ready session")
+                    }
+                },
             ))
         }
-    }
-    if wallet_knows(btc, &file.session.original_txid) {
-        // The receiver broadcast the Original while the proposal waited for
-        // signatures: the payjoin would be a double spend.
-        return Err(tagged(
-            ERR_PAYJOIN_STATE,
-            "the Original is already on the network; record it with payjoin_fallback",
-        ));
     }
     let proposal_b64 = file.session.proposal_psbt.clone().unwrap_or_default();
     let proposal = WalletManager::psbt_from_base64(&proposal_b64).map_err(|e| e.to_string())?;
@@ -1050,11 +1198,7 @@ pub fn finish(state: &AppState, p: &PayjoinFinishParams) -> Result<Value, String
         }
     };
     let txid = broadcast(state, btc, &path, &mut file, tx)?;
-    file.session.state = COMPLETED.into();
-    file.session.txid = Some(txid.clone());
-    file.session.last_error = None;
-    save(&path, &mut file)?;
-    eprintln!("[payjoin] session {} {COMPLETED}: {txid}", file.session.id);
+    settle(&path, &mut file, COMPLETED, txid.clone())?;
     Ok(serde_json::json!({ "txid": txid }))
 }
 
@@ -1062,6 +1206,9 @@ pub fn fallback(state: &AppState, p: &PayjoinIdParams) -> Result<Value, String> 
     let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
     let path = session_path(state, &p.wallet_id, &p.id)?;
     let mut file = load(&path)?;
+    // The Original already in the history (the receiver broadcast it) is
+    // recorded without sending anything.
+    let found = reconcile(btc, &path, &mut file)?;
     match file.session.state.as_str() {
         COMPLETED => {
             return Err(tagged(
@@ -1072,24 +1219,17 @@ pub fn fallback(state: &AppState, p: &PayjoinIdParams) -> Result<Value, String> 
         FALLBACK => return Ok(serde_json::json!({ "txid": file.session.txid })),
         _ => {}
     }
+    if let OnChain::Elsewhere { coin, txid } = &found {
+        return Err(tagged(ERR_PAYJOIN_STATE, spent_elsewhere(coin, txid)));
+    }
     let original =
         WalletManager::psbt_from_base64(&file.original_psbt).map_err(|e| e.to_string())?;
-    let txid = if wallet_knows(btc, &file.session.original_txid) {
-        // Already on the network (the receiver broadcast it): only the
-        // session has to learn it.
-        file.session.original_txid.clone()
-    } else {
-        // Signed before a coin may have been frozen: a frozen coin still
-        // does not move.
-        refuse_frozen_inputs(&original, &state.frozen_on(CoinChain::Bitcoin))
-            .map_err(|e| e.to_string())?;
-        broadcast(state, btc, &path, &mut file, original.extract_tx())?
-    };
-    file.session.state = FALLBACK.into();
-    file.session.txid = Some(txid.clone());
-    file.session.last_error = None;
-    save(&path, &mut file)?;
-    eprintln!("[payjoin] session {} {FALLBACK}: {txid}", file.session.id);
+    // Signed before a coin may have been frozen: a frozen coin still does
+    // not move.
+    refuse_frozen_inputs(&original, &state.frozen_on(CoinChain::Bitcoin))
+        .map_err(|e| e.to_string())?;
+    let txid = broadcast(state, btc, &path, &mut file, original.extract_tx())?;
+    settle(&path, &mut file, FALLBACK, txid.clone())?;
     Ok(serde_json::json!({ "txid": txid }))
 }
 
@@ -1107,16 +1247,25 @@ pub fn list(state: &AppState, wallet_id: &str) -> Result<Vec<PayjoinSessionDto>,
 /// Deletes a session's record, which releases its coins. Refused once the
 /// Original has left the device and neither transaction was broadcast: the
 /// receiver can still broadcast the Original, so its coins must stay held
-/// and the session must end by `payjoin_finish` or `payjoin_fallback`.
+/// and the session must end by `payjoin_finish` or `payjoin_fallback` —
+/// unless the wallet's history shows a coin of the Original spent by
+/// another transaction, after which neither can ever confirm.
 pub fn forget(state: &AppState, p: &PayjoinIdParams) -> Result<(), String> {
     let path = session_path(state, &p.wallet_id, &p.id)?;
-    let file = load(&path)?;
-    if file.session.original_exposed && !is_settled(&file.session.state) {
+    let mut file = load(&path)?;
+    let found = match wallet_of(state, &file) {
+        Some(btc) => reconcile(btc, &path, &mut file)?,
+        None => OnChain::Unseen,
+    };
+    let dead = matches!(found, OnChain::Elsewhere { .. });
+    if file.session.original_exposed && !is_settled(&file.session.state) && !dead {
         return Err(tagged(
             ERR_PAYJOIN_ORIGINAL_EXPOSED,
             format!(
                 "the session is {} and its Original was sent to the receiver, who can \
-                 broadcast it at any time; end it with payjoin_finish or payjoin_fallback",
+                 broadcast it at any time; end it with payjoin_finish or payjoin_fallback \
+                 (or forget it once the synced history shows one of its coins spent by \
+                 another transaction)",
                 file.session.state
             ),
         ));

@@ -977,6 +977,33 @@ impl WalletManager {
         Some((unsigned + 2 * per_input + added, 164 + per_input + heaviest))
     }
 
+    /// The transactions of the wallet's history (as of its last sync) that
+    /// spend any of `outpoints`, with their raw transaction (always set)
+    /// and confirmation.
+    pub fn spenders_of(
+        &self,
+        outpoints: &BTreeSet<bdk::bitcoin::OutPoint>,
+    ) -> Result<Vec<bdk::TransactionDetails>, TemplarError> {
+        let this = std::panic::AssertUnwindSafe(self);
+        catch_bdk(move || {
+            let txs = this.wallet.list_transactions(true).map_err(|e| {
+                TemplarError::from(BitcoinError::SyncFailed(format!(
+                    "List transactions failed: {e}"
+                )))
+            })?;
+            Ok(txs
+                .into_iter()
+                .filter(|d| {
+                    d.transaction.as_ref().is_some_and(|tx| {
+                        tx.input
+                            .iter()
+                            .any(|i| outpoints.contains(&i.previous_output))
+                    })
+                })
+                .collect())
+        })
+    }
+
     /// Gives every input that spends one of this wallet's coins, and every
     /// output that pays it, the data a signer needs, from the wallet's own
     /// database: the previous transaction and output, the key origins and

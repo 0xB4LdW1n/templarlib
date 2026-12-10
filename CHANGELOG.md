@@ -47,6 +47,13 @@ with 0, any release may change the method contract.
   `PAYJOIN_RESERVED`. Held in every state but `completed` and `fallback`,
   released when the session settles or is forgotten; not frozen coins.
   `list_utxos` rows gain `reserved: bool`.
+- Payjoin sessions read the wallet's synced history before `payjoin_step`,
+  `payjoin_finish`, `payjoin_fallback` and `payjoin_forget`: the Original
+  there records `fallback`, the payjoin `completed` (a broadcast whose
+  answer was lost), without broadcasting; another transaction spending a
+  coin of the Original records `failed` and lets `payjoin_forget` remove
+  the session, since neither can confirm. `WalletManager::spenders_of`
+  in `templar-core`.
 - `templar-core`: `bitcoin::payjoin` (URI parsing, the v1/v2 sender
   rounds, `check_proposal`), `http::send_bytes`,
   `WalletManager::own_utxo` and `restore_own_psbt_data`;
