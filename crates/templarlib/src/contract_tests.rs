@@ -8101,14 +8101,15 @@ mod payjoin_send {
     }
 
     /// A BIP 77 payjoin between two fresh wallets of a Templar testlab's
-    /// Bitcoin regtest, through a payjoin-mailroom (directory and relay):
+    /// Bitcoin regtest, through two payjoin-mailrooms (one as directory, the
+    /// other as OHTTP relay: a mailroom refuses to be both for one request):
     /// B receives with the payjoin crate's receiver and adds one of its
     /// coins, A sends with the engine (`payjoin_start`, `payjoin_step`,
     /// `payjoin_finish`). After a block, B holds its coin plus the payment
     /// and A's history marks the transaction as a payjoin. See
     /// docs/guides/LIVE_TESTS.md.
     #[test]
-    #[ignore = "needs a scratch Templar testlab and a payjoin-mailroom (TEMPLAR_LIVE_TESTLAB_URL, TEMPLAR_LIVE_PAYJOIN_MAILROOM, TEMPLAR_PAYJOIN_OHTTP_RELAYS)"]
+    #[ignore = "needs a scratch Templar testlab and two payjoin-mailrooms (TEMPLAR_LIVE_TESTLAB_URL, TEMPLAR_LIVE_PAYJOIN_MAILROOM, TEMPLAR_PAYJOIN_OHTTP_RELAYS)"]
     fn live_testlab_payjoin_v2_send() {
         let need = |name: &str| {
             std::env::var(name)
@@ -8120,10 +8121,18 @@ mod payjoin_send {
         let mailroom = need("TEMPLAR_LIVE_PAYJOIN_MAILROOM")
             .trim_end_matches('/')
             .to_string();
-        let relays = need("TEMPLAR_PAYJOIN_OHTTP_RELAYS");
+        // The relay is a second mailroom: the directory answers 403 to a
+        // request relayed by its own instance.
+        let relay = need("TEMPLAR_PAYJOIN_OHTTP_RELAYS")
+            .split(',')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
         assert!(
-            relays.contains(&mailroom),
-            "the engine must use the mailroom as relay"
+            !relay.is_empty() && relay != mailroom,
+            "the relay must be another mailroom than the directory"
         );
         let mine = || {
             super::lab_post(
@@ -8182,7 +8191,7 @@ mod payjoin_send {
         use payjoin::persist::OptionalTransitionOutcome;
         let mut receiver = receiver;
         let original = loop {
-            let (req, ctx) = receiver.create_poll_request(mailroom.as_str()).unwrap();
+            let (req, ctx) = receiver.create_poll_request(relay.as_str()).unwrap();
             match receiver
                 .process_response(&post_ohttp(&req), ctx)
                 .save(&events)
@@ -8247,7 +8256,7 @@ mod payjoin_send {
             .finalize_proposal(sign)
             .save(&events)
             .unwrap();
-        let (req, ctx) = proposal.create_post_request(mailroom.as_str()).unwrap();
+        let (req, ctx) = proposal.create_post_request(relay.as_str()).unwrap();
         proposal
             .process_response(&post_ohttp(&req), ctx)
             .save(&events)

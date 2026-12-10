@@ -149,11 +149,11 @@ book has no asset registry"`, as on 2026-11-17 against the owner's lab);
 with the registry, `issue_asset` announces the token and other wallets
 name it (`live_testlab_registered_token_is_named_for_another_wallet`).
 
-## Payjoin against a scratch testlab and a payjoin-mailroom
+## Payjoin against a scratch testlab and two payjoin-mailrooms
 
 | Test | Crate | What it proves |
 |---|---|---|
-| `live_testlab_payjoin_v2_send` | templarlib | a BIP 77 payjoin on a lab's Bitcoin regtest: two fresh wallets join the lab and get regtest BTC through its admin API (A 0.002, B 0.001); B runs the payjoin crate's v2 receiver on the mailroom and adds its coin; A pays B's URI for 60 000 sats with `payjoin_start`, `payjoin_step` (posts, then polls until `proposal_ready`) and `payjoin_finish`; after a block B holds at least 159 000 sats, A's `list_activity` row has `payjoin: true`, and the completed session is forgotten |
+| `live_testlab_payjoin_v2_send` | templarlib | a BIP 77 payjoin on a lab's Bitcoin regtest: two fresh wallets join the lab and get regtest BTC through its admin API (A 0.002, B 0.001); B runs the payjoin crate's v2 receiver on the directory and adds its coin; A pays B's URI for 60 000 sats with `payjoin_start`, `payjoin_step` (posts, then polls until `proposal_ready`) and `payjoin_finish`; after a block B holds at least 159 000 sats, A's `list_activity` row has `payjoin: true`, and the completed session is forgotten |
 
 It needs, and never starts or stops:
 
@@ -161,27 +161,30 @@ It needs, and never starts or stops:
   test funds and mines through `POST /admin/api/send` and `/mine`). Point
   it at a throwaway lab, not one someone is using: there is no default
   URL for this test;
-- a [payjoin-mailroom](https://github.com/payjoin/rust-payjoin/tree/master/payjoin-mailroom)
-  (directory and OHTTP relay in one server) reachable from here, e.g. run
-  locally on `http://127.0.0.1:8080`. Give it as an IP address, not
-  `localhost`: the engine never uses a relay of the directory's own
-  domain, and a local name counts as one; IP addresses are not compared.
+- two [payjoin-mailroom](https://github.com/payjoin/rust-payjoin/tree/master/payjoin-mailroom)
+  processes reachable from here, each with its own `listener` and
+  `storage_dir`: one is the directory, the other the OHTTP relay. One
+  process cannot be both: a mailroom answers 403 to a request relayed by
+  its own instance ("Relay and gateway must be operated by different
+  entities"). Give both as IP addresses, not `localhost`: the engine never
+  uses a relay of the directory's own domain, and a local name counts as
+  one; IP addresses are not compared.
 
 | Variable | Effect |
 |---|---|
 | `TEMPLAR_LIVE_TESTLAB_URL` | the scratch lab's base URL (required) |
-| `TEMPLAR_LIVE_PAYJOIN_MAILROOM` | the mailroom's base URL: B's directory, and the relay B uses (required) |
-| `TEMPLAR_PAYJOIN_OHTTP_RELAYS` | the engine's relay list; set it to the mailroom's URL too (required) |
+| `TEMPLAR_LIVE_PAYJOIN_MAILROOM` | the directory's base URL, where B's mailbox lives (required) |
+| `TEMPLAR_PAYJOIN_OHTTP_RELAYS` | the engine's relay list: the other mailroom's URL; B uses its first entry too (required) |
 
 ```bash
 TEMPLAR_LIVE_TESTLAB_URL=http://127.0.0.1:<scratch lab port> \
 TEMPLAR_LIVE_PAYJOIN_MAILROOM=http://127.0.0.1:8080 \
-TEMPLAR_PAYJOIN_OHTTP_RELAYS=http://127.0.0.1:8080 \
+TEMPLAR_PAYJOIN_OHTTP_RELAYS=http://127.0.0.1:8081 \
 cargo test -p templarlib live_testlab_payjoin -- --ignored --nocapture
 ```
 
-Each of A's polls waits up to 30 s at the directory. Not run yet: written
-with the feature on 2026-12-10, it has only been compiled.
+Each of A's polls waits up to 30 s at the directory. Last run: 2026-12-10,
+payjoin-mailroom 0.1.3, passed.
 
 ## Against SideSwap's public testnet API
 
