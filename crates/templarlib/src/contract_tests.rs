@@ -7158,7 +7158,9 @@ mod payjoin_send {
         let s = env.ok("payjoin_step", ids.clone());
         let proposal = s["proposal_psbt"].as_str().unwrap().to_string();
 
-        // Another PSBT, even signed by this wallet: refused.
+        // Another PSBT, even signed by this wallet: refused. (A fresh coin:
+        // the session holds the first one.)
+        fund(&env, &[30_000]);
         let other = env.ok(
             "build_unsigned_psbt",
             json!({ "wallet_id": id, "address": payee.address, "amount_sats": 1_000, "fee_rate": 2.0 }),
@@ -7790,6 +7792,174 @@ mod payjoin_send {
             .expect("payjoin in history");
         assert_eq!(row["payjoin"], json!(true), "{row}");
         assert!(a.ok("payjoin_forget", ids).is_null());
+    }
+
+    // ── Reserved coins ───────────────────────────────────────────────────
+
+    fn utxo<'a>(utxos: &'a Value, outpoint: &str) -> &'a Value {
+        utxos
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["outpoint"] == json!(outpoint))
+            .unwrap_or_else(|| panic!("{outpoint} not in {utxos}"))
+    }
+
+    #[test]
+    fn coins_of_an_open_session_are_reserved_until_it_settles() {
+        let (mut env, id) = funded_env(&[100_000]);
+        let coin = {
+            let btc = env.state.bitcoin.as_ref().unwrap();
+            btc.list_unspent().unwrap()[0].outpoint.to_string()
+        };
+        let payee = Payee::new();
+        // Built and signed before the session: refused once it holds the coin.
+        let unsigned = env.ok(
+            "build_unsigned_psbt",
+            json!({ "wallet_id": id, "address": payee.address, "amount_sats": 10_000, "fee_rate": 2.0 }),
+        );
+        let signed = env.ok(
+            "sign_psbt",
+            json!({ "wallet_id": id, "psbt_base64": unsigned }),
+        );
+
+        env.state.payjoin_transport = Some(Arc::new(|_: &HttpRequest| {
+            Ok(HttpAnswer {
+                status: 400,
+                body: br#"{"errorCode":"unavailable","message":"no"}"#.to_vec(),
+            })
+        }));
+        let sent = capture_broadcasts(&mut env);
+        let s = start_v1(&mut env, &id, &payee);
+        let ids = json!({ "wallet_id": id, "id": s["id"] });
+
+        let utxos = env.ok("list_utxos", json!({ "wallet_id": id, "chain": "BTC" }));
+        let row = utxo(&utxos, &coin);
+        assert_eq!(row["reserved"], json!(true), "{row}");
+        assert_eq!(
+            row["state"],
+            json!("available"),
+            "reserved is not frozen: {row}"
+        );
+        let liquid = env.ok("list_utxos", json!({ "wallet_id": id, "chain": "liquid" }));
+        assert!(liquid
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|u| u["reserved"] == json!(false)));
+
+        // Automatic selection leaves it out, and says why.
+        let pay = |amount: u64, utxos: Option<Vec<String>>| {
+            json!({ "wallet_id": id, "asset_id": "BTC", "address": payee.address,
+                    "amount_sats": amount, "fee_rate": 2.0, "utxos": utxos })
+        };
+        let err = env.err("preview_transaction", pay(10_000, None));
+        assert!(
+            err.contains("coins held by an open payjoin session"),
+            "{err}"
+        );
+        assert!(!err.contains("frozen"), "{err}");
+        // Picked by hand, built elsewhere, or a second session: refused.
+        let picked = Some(vec![coin.clone()]);
+        for method in [
+            "preview_transaction",
+            "send_transaction",
+            "build_unsigned_psbt",
+        ] {
+            let err = env.err(method, pay(10_000, picked.clone()));
+            assert!(err.starts_with("PAYJOIN_RESERVED: "), "{method}: {err}");
+            assert!(
+                err.contains(&coin) && err.contains(s["id"].as_str().unwrap()),
+                "{err}"
+            );
+        }
+        for method in ["build_consolidation_psbt", "consolidate_utxos"] {
+            let err = env.err(
+                method,
+                json!({ "wallet_id": id, "outpoints": [coin], "chain": "BTC", "fee_rate": 2.0 }),
+            );
+            assert!(err.starts_with("PAYJOIN_RESERVED: "), "{method}: {err}");
+        }
+        let err = env.err(
+            "sign_psbt",
+            json!({ "wallet_id": id, "psbt_base64": unsigned }),
+        );
+        assert!(err.starts_with("PAYJOIN_RESERVED: "), "{err}");
+        let err = env.err(
+            "broadcast_signed_psbt",
+            json!({ "wallet_id": id, "psbt_base64": signed }),
+        );
+        assert!(err.starts_with("PAYJOIN_RESERVED: "), "{err}");
+        let err = env.err(
+            "payjoin_start",
+            json!({ "wallet_id": id, "uri": payee.v1_uri(10_000), "fee_rate": 2.0, "utxos": [coin] }),
+        );
+        assert!(err.starts_with("PAYJOIN_RESERVED: "), "{err}");
+        let err = env.err(
+            "payjoin_start",
+            json!({ "wallet_id": id, "uri": payee.v1_uri(10_000), "fee_rate": 2.0, "signed_psbt": signed }),
+        );
+        assert!(err.starts_with("PAYJOIN_RESERVED: "), "{err}");
+        assert!(sent.lock().unwrap().is_empty());
+
+        // A failed session still holds it: the receiver has the Original.
+        let f = env.ok("payjoin_step", ids.clone());
+        assert_eq!(f["state"], json!("failed"));
+        let utxos = env.ok("list_utxos", json!({ "wallet_id": id, "chain": "BTC" }));
+        assert_eq!(utxo(&utxos, &coin)["reserved"], json!(true));
+
+        // Settled: released (the wallet sees the coin spent at its next sync).
+        env.ok("payjoin_fallback", ids);
+        let utxos = env.ok("list_utxos", json!({ "wallet_id": id, "chain": "BTC" }));
+        assert_eq!(utxo(&utxos, &coin)["reserved"], json!(false));
+        env.ok("preview_transaction", pay(10_000, picked));
+    }
+
+    #[test]
+    fn forgetting_an_unsent_session_releases_its_coins() {
+        let (mut env, id) = funded_env(&[100_000]);
+        no_network(&mut env);
+        let payee = Payee::new();
+        let s = start_v1(&mut env, &id, &payee);
+        let utxos = env.ok("list_utxos", json!({ "wallet_id": id, "chain": "BTC" }));
+        assert_eq!(utxos[0]["reserved"], json!(true));
+        env.ok("payjoin_forget", json!({ "wallet_id": id, "id": s["id"] }));
+        let utxos = env.ok("list_utxos", json!({ "wallet_id": id, "chain": "BTC" }));
+        assert_eq!(utxos[0]["reserved"], json!(false));
+        // The same coin can start a new session.
+        start_v1(&mut env, &id, &payee);
+    }
+
+    #[test]
+    fn a_frozen_and_reserved_wallet_names_both_when_short() {
+        let (mut env, id) = funded_env(&[100_000, 40_000]);
+        no_network(&mut env);
+        let payee = Payee::new();
+        let (big, small) = {
+            let btc = env.state.bitcoin.as_ref().unwrap();
+            let mut coins = btc.list_unspent().unwrap();
+            coins.sort_by_key(|u| u.txout.value);
+            (coins[1].outpoint.to_string(), coins[0].outpoint.to_string())
+        };
+        env.ok(
+            "payjoin_start",
+            json!({ "wallet_id": id, "uri": payee.v1_uri(60_000), "fee_rate": 2.0, "utxos": [big] }),
+        );
+        env.ok(
+            "set_utxos_frozen",
+            json!({ "wallet_id": id, "chain": "BTC", "outpoints": [small], "frozen": true }),
+        );
+        let err = env.err(
+            "preview_transaction",
+            json!({ "wallet_id": id, "asset_id": "BTC", "address": payee.address,
+                    "amount_sats": 10_000, "fee_rate": 2.0 }),
+        );
+        assert!(err.contains("frozen coins are left out"), "{err}");
+        assert!(err.contains("held by an open payjoin session"), "{err}");
+        let utxos = env.ok("list_utxos", json!({ "wallet_id": id, "chain": "BTC" }));
+        assert_eq!(utxo(&utxos, &small)["state"], json!("frozen"));
+        assert_eq!(utxo(&utxos, &small)["reserved"], json!(false));
+        assert_eq!(utxo(&utxos, &big)["reserved"], json!(true));
     }
 
     // ── Session rules ────────────────────────────────────────────────────

@@ -2,13 +2,13 @@
 
 use std::str::FromStr;
 
-use templar_core::bitcoin::wallet::refuse_frozen_inputs;
 use templar_core::{
     check_input_utxos, inspect_psbt, inspect_psbt_on, public_descriptor, BitcoinTxid, CoinChain,
     WalletManager, WalletProfile,
 };
 
 use crate::handlers::asset_names::{self, FROM_WALLET};
+use crate::handlers::holds::BtcHolds;
 use crate::state::{AppState, ChainSyncOutcome};
 use crate::types::{
     AddressInfoDto, AssetBalanceDto, DashboardDto, FeeBumpPreviewDto, PsbtInputDto,
@@ -400,7 +400,8 @@ pub fn list_transactions(state: &AppState) -> Result<Vec<TransactionDto>, String
     if let Some(btc) = &state.bitcoin {
         let tip = btc.get_tip_height();
         let txs = btc.list_transactions().map_err(|e| e.to_string())?;
-        let frozen = state.frozen_on(CoinChain::Bitcoin);
+        let holds = BtcHolds::of(state);
+        let left_out = holds.left_out();
         let (can_authorize, signer_reason) = fee_bump_signer_capability(state);
         let payjoins = completed_payjoins(state);
         for tx in txs {
@@ -416,9 +417,18 @@ pub fn list_transactions(state: &AppState) -> Result<Vec<TransactionDto>, String
                 .as_ref()
                 .map(|ct| tip.saturating_sub(ct.height) + 1)
                 .unwrap_or(0);
-            let bump = (confirmations == 0)
-                .then(|| btc.fee_bump_capabilities(tx.txid, &frozen).ok())
+            let mut bump = (confirmations == 0)
+                .then(|| btc.fee_bump_capabilities(tx.txid, &left_out).ok())
                 .flatten();
+            // Replacing a transaction an open payjoin's Original spends from
+            // would take the reserved coin away.
+            if let Some(b) = bump
+                .as_mut()
+                .filter(|_| holds.refuse_replacing(&tx.txid).is_err())
+            {
+                b.can_rbf = false;
+                b.can_cancel = false;
+            }
             let technical_speed = bump.as_ref().is_some_and(|b| b.can_rbf || b.can_cpfp);
             let technical_cancel = bump.as_ref().is_some_and(|b| b.can_cancel);
             let unavailable_reason = if confirmations > 0 {
@@ -550,7 +560,8 @@ pub fn preview_fee_bump(
 ) -> Result<FeeBumpPreviewDto, String> {
     let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
     let txid = BitcoinTxid::from_str(txid).map_err(|e| format!("Invalid transaction id: {e}"))?;
-    let frozen = state.frozen_on(CoinChain::Bitcoin);
+    let holds = BtcHolds::of(state);
+    let frozen = holds.left_out();
     let caps = btc
         .fee_bump_capabilities(txid, &frozen)
         .map_err(|e| e.to_string())?;
@@ -566,7 +577,10 @@ pub fn preview_fee_bump(
         },
         other => return Err(format!("Unknown fee-bump action: {other}")),
     }
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| holds.explain(e))?;
+    if plan.method != "cpfp" {
+        holds.refuse_replacing(&txid)?;
+    }
     let cpfp = plan.method == "cpfp";
     let extra = if cpfp {
         plan.new_fee_sats
@@ -654,6 +668,7 @@ pub fn list_utxos(state: &AppState, chain: &str) -> Result<Vec<UtxoDto>, String>
                         ticker: Some(ticker),
                         asset_id: Some(asset_id),
                         metadata_source: shown_as.source.to_string(),
+                        reserved: false,
                     }
                 })
                 .collect())
@@ -662,6 +677,7 @@ pub fn list_utxos(state: &AppState, chain: &str) -> Result<Vec<UtxoDto>, String>
             let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
             let utxos = btc.list_unspent().map_err(|e| e.to_string())?;
             let frozen = state.frozen_on(CoinChain::Bitcoin);
+            let holds = BtcHolds::of(state);
             // BDK lists a mempool output the moment a sync sees it, with no
             // depth on the UTXO itself; the transaction that created it
             // carries the block it landed in, if any. One pass over the
@@ -690,6 +706,7 @@ pub fn list_utxos(state: &AppState, chain: &str) -> Result<Vec<UtxoDto>, String>
                     let amount = u.txout.value;
                     let txid = u.outpoint.txid.to_string();
                     let outpoint = format!("{txid}:{}", u.outpoint.vout);
+                    let reserved = holds.is_reserved(&outpoint);
                     // A coin whose transaction the history does not know is
                     // treated as confirmed: the history is the same database
                     // the UTXO came from, so the only way to miss it is a
@@ -717,6 +734,7 @@ pub fn list_utxos(state: &AppState, chain: &str) -> Result<Vec<UtxoDto>, String>
                         ticker: Some("BTC".to_string()),
                         asset_id: None,
                         metadata_source: FROM_WALLET.to_string(),
+                        reserved,
                     }
                 })
                 .collect())
@@ -949,15 +967,11 @@ pub fn preview_send(
     utxos: Option<Vec<String>>,
 ) -> Result<TxPreviewDto, String> {
     let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
+    let holds = BtcHolds::of(state);
+    holds.refuse_picked(utxos.as_deref())?;
     let psbt = btc
-        .create_tx_multi(
-            outputs,
-            fee_rate,
-            None,
-            utxos,
-            &state.frozen_on(CoinChain::Bitcoin),
-        )
-        .map_err(|e| e.to_string())?;
+        .create_tx_multi(outputs, fee_rate, None, utxos, &holds.left_out())
+        .map_err(|e| holds.explain(e))?;
 
     // Compute fee: sum of segwit witness_utxo values minus all outputs.
     let in_sum: u64 = psbt
@@ -1017,15 +1031,11 @@ pub fn send_bitcoin(
     utxos: Option<Vec<String>>,
 ) -> Result<serde_json::Value, String> {
     let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
+    let holds = BtcHolds::of(state);
+    holds.refuse_picked(utxos.as_deref())?;
     let mut psbt = btc
-        .create_tx_multi(
-            outputs,
-            fee_rate,
-            None,
-            utxos,
-            &state.frozen_on(CoinChain::Bitcoin),
-        )
-        .map_err(|e| e.to_string())?;
+        .create_tx_multi(outputs, fee_rate, None, utxos, &holds.left_out())
+        .map_err(|e| holds.explain(e))?;
     let finalized = btc.sign(&mut psbt).map_err(|e| e.to_string())?;
     if !finalized {
         let psbt_b64 = WalletManager::psbt_to_base64(&psbt);
@@ -1059,15 +1069,17 @@ pub fn build_consolidation_psbt(
         return Err("Liquid consolidation is not supported yet".into());
     }
     let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
+    let holds = BtcHolds::of(state);
+    holds.refuse_picked(Some(outpoints))?;
     let dest = btc.get_new_address().map_err(|e| e.to_string())?;
     let psbt = btc
         .create_consolidation_tx(
             &dest.address.to_string(),
             fee_rate,
             outpoints,
-            &state.frozen_on(CoinChain::Bitcoin),
+            &holds.left_out(),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| holds.explain(e))?;
     Ok(WalletManager::psbt_to_base64(&psbt))
 }
 
@@ -1086,15 +1098,17 @@ pub fn consolidate_utxos(
 
     let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
 
+    let holds = BtcHolds::of(state);
+    holds.refuse_picked(Some(outpoints))?;
     let dest = btc.get_new_address().map_err(|e| e.to_string())?;
     let mut psbt = btc
         .create_consolidation_tx(
             &dest.address.to_string(),
             fee_rate,
             outpoints,
-            &state.frozen_on(CoinChain::Bitcoin),
+            &holds.left_out(),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| holds.explain(e))?;
     let finalized = btc.sign(&mut psbt).map_err(|e| e.to_string())?;
     if !finalized {
         // Same hazard as send_bitcoin: an under-signed PSBT extracts to a
@@ -1137,15 +1151,11 @@ pub fn sign_transaction_hw(
     };
 
     let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
+    let holds = BtcHolds::of(state);
+    holds.refuse_picked(utxos.as_deref())?;
     let psbt = btc
-        .create_tx_multi(
-            outputs,
-            fee_rate,
-            None,
-            utxos,
-            &state.frozen_on(CoinChain::Bitcoin),
-        )
-        .map_err(|e| e.to_string())?;
+        .create_tx_multi(outputs, fee_rate, None, utxos, &holds.left_out())
+        .map_err(|e| holds.explain(e))?;
 
     let psbt_b64 = WalletManager::psbt_to_base64(&psbt);
     WalletManager::sign_psbt_with_hw(&fingerprint, &psbt_b64).map_err(|e| e.to_string())
@@ -1176,15 +1186,11 @@ pub fn build_unsigned_psbt(
     utxos: Option<Vec<String>>,
 ) -> Result<String, String> {
     let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
+    let holds = BtcHolds::of(state);
+    holds.refuse_picked(utxos.as_deref())?;
     let psbt = btc
-        .create_tx_multi(
-            outputs,
-            fee_rate,
-            None,
-            utxos,
-            &state.frozen_on(CoinChain::Bitcoin),
-        )
-        .map_err(|e| e.to_string())?;
+        .create_tx_multi(outputs, fee_rate, None, utxos, &holds.left_out())
+        .map_err(|e| holds.explain(e))?;
     Ok(WalletManager::psbt_to_base64(&psbt))
 }
 
@@ -1192,6 +1198,7 @@ pub fn build_unsigned_psbt(
 pub fn broadcast_signed_psbt(state: &AppState, signed_psbt_b64: &str) -> Result<String, String> {
     let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
     let mut psbt = WalletManager::psbt_from_base64(signed_psbt_b64).map_err(|e| e.to_string())?;
+    BtcHolds::of(state).refuse_reserved(&psbt)?;
     let tx = btc
         .finalize_external(&mut psbt)
         .map_err(|e| e.to_string())?;
@@ -1422,8 +1429,9 @@ pub fn sign_psbt_handler(
 ) -> Result<String, String> {
     let entry = state.registry.find(wallet_id).ok_or("Wallet not found")?;
     let mut psbt = WalletManager::psbt_from_base64(psbt_base64).map_err(|e| e.to_string())?;
-    // A PSBT built elsewhere may reach for a coin the user froze here.
-    refuse_frozen_inputs(&psbt, entry.frozen.on(CoinChain::Bitcoin)).map_err(|e| e.to_string())?;
+    // A PSBT built elsewhere may reach for a coin the user froze here, or
+    // one an open payjoin session holds (its own proposal passes).
+    BtcHolds::of_wallet(state, Some(wallet_id)).refuse_psbt(&psbt, true)?;
     // What the review screen showed must be what the signature commits to.
     check_input_utxos(&psbt).map_err(|e| e.to_string())?;
     match &entry.profile {

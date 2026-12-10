@@ -31,7 +31,7 @@ application state (the open wallet, the vault, the registry) goes in
 |---|---|
 | `src/lib.rs` | `TemplarLib` (the public facade), `METHODS` (every accepted method name), the mutex. |
 | `src/dispatch.rs` | `dispatch()` wraps every result in `{"ok": …}` / `{"err": "…"}`. `try_dispatch()` answers `version` first, then fails every other call with the startup error if there is one, then routes by name: it deserializes the parameters into a DTO, opens the wallet when the method needs it (`ensure_wallet_open`), applies the network and asset guards, and calls a handler. |
-| `src/handlers/` | The workflows, one module per area: `vault`, `registry`, `wallet_ops` (open, sync), `bitcoin` (dashboard, addresses, activity, UTXOs, sends, PSBT), `liquid` (network, sends, PSET, assets, the protocol methods), `hw` (USB devices, HWI, watch-only and hardware wallets), `backup`, `history`, `peg`, `swaps` (LiquiDEX), `cross_swaps` (BTC ↔ Liquid HTLC), `payjoin` (payjoin send sessions, over `templar_core::bitcoin::payjoin`). |
+| `src/handlers/` | The workflows, one module per area: `vault`, `registry`, `wallet_ops` (open, sync), `bitcoin` (dashboard, addresses, activity, UTXOs, sends, PSBT), `liquid` (network, sends, PSET, assets, the protocol methods), `hw` (USB devices, HWI, watch-only and hardware wallets), `backup`, `history`, `peg`, `swaps` (LiquiDEX), `cross_swaps` (BTC ↔ Liquid HTLC), `payjoin` (payjoin send sessions, over `templar_core::bitcoin::payjoin`), `holds` (the Bitcoin coins builders leave out and signers refuse: frozen, and reserved by open payjoin sessions). |
 | `src/state.rs` | `AppState`: everything one engine holds between calls. |
 | `src/types.rs` | Request and response DTOs shared with hosts. Some handler-local DTOs live in their handler module (`peg`, `swaps`, `cross_swaps`, `history`, `backup`). |
 | `src/contract_tests.rs` | Offline tests that drive `dispatch()` and assert the JSON keys hosts read. |
@@ -165,6 +165,30 @@ call releases the lock between its two halves. A panic while sending
 clears the in-flight mark (a drop guard). The `dispatch` route of
 `payjoin_step`, used by the contract tests, runs the same three steps
 inside the lock.
+
+## Coins no transaction may spend
+
+Two sets, kept apart, both enforced by the engine and not by the
+screens (`handlers::holds::BtcHolds` on Bitcoin):
+
+- **Frozen** coins, the user's choice, stored on the registry entry
+  (`WalletEntry.frozen`, CLAUDE.md §5) and changed only by
+  `set_utxos_frozen`.
+- **Reserved** coins (with `payjoin`): the inputs of the Original of every
+  payjoin session that is neither `completed` nor `fallback` nor
+  forgotten, read from the session files each time
+  (`handlers::payjoin::reservations`). Nothing stores them; they go away
+  when the session settles.
+
+Every Bitcoin builder gets both as the set BDK leaves out
+(`BtcHolds::left_out`); a hand-picked coin, a PSBT about to be signed or
+broadcast, and an RBF or cancel of a transaction an Original spends from
+are refused for a reserved coin with `PAYJOIN_RESERVED` and for a frozen
+one with the frozen error. A shortfall names what was left out
+(`BtcHolds::explain`). The session's own finish and fallback are exempt,
+and a `proposal_ready` proposal may be signed (not broadcast) through
+`sign_psbt` and `sign_psbt_hw`. A new Bitcoin spend or sign path takes
+`BtcHolds`, not `AppState::frozen_on` alone.
 
 ## Storage
 

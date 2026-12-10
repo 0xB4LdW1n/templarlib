@@ -636,6 +636,11 @@ pub struct UtxoDto {
     /// Who named the asset (see `AssetBalanceDto::metadata_source`).
     #[serde(default = "from_wallet")]
     pub metadata_source: String,
+    /// Bitcoin: an open payjoin session holds the coin (its Original spends
+    /// it), so no other transaction may pick it until the session completes,
+    /// falls back or is forgotten. Not a frozen coin. Always false on Liquid.
+    #[serde(default)]
+    pub reserved: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug)]

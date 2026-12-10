@@ -8,7 +8,10 @@
 //! number. It holds no wallet secret; the v2 log holds the HPKE key that
 //! decrypts the receiver's reply.
 //!
-//! A session can be forgotten
+//! The inputs of a session's Original are reserved (see [`Reservations`])
+//! from `payjoin_start` until the session is `completed`, `fallback` or
+//! forgotten: no other transaction may spend them while the receiver may
+//! still broadcast the Original or its payjoin. A session can be forgotten
 //! before its Original leaves the device, or once one of the two
 //! transactions was broadcast; in between the only exits are
 //! `payjoin_finish` and `payjoin_fallback` (`PAYJOIN_ORIGINAL_EXPOSED`).
@@ -21,25 +24,27 @@
 //! drops the answer. One round per session at a time
 //! (`AppState::payjoin_inflight`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bdk::bitcoin::psbt::PartiallySignedTransaction;
-use bdk::bitcoin::{OutPoint, Transaction};
+use bdk::bitcoin::{OutPoint, Transaction, Txid};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use templar_core::bitcoin::payjoin::{
     self as pj, OriginalTerms, PrepareError, StepOutcome, ERR_PAYJOIN_AMOUNT, ERR_PAYJOIN_BUSY,
     ERR_PAYJOIN_INVALID_PSBT, ERR_PAYJOIN_INVALID_URI, ERR_PAYJOIN_NEEDS_SIGNED_PSBT,
-    ERR_PAYJOIN_NOT_FOUND, ERR_PAYJOIN_NO_RELAY, ERR_PAYJOIN_ORIGINAL_EXPOSED, ERR_PAYJOIN_STATE,
+    ERR_PAYJOIN_NOT_FOUND, ERR_PAYJOIN_NO_RELAY, ERR_PAYJOIN_ORIGINAL_EXPOSED,
+    ERR_PAYJOIN_RESERVED, ERR_PAYJOIN_STATE,
 };
 use templar_core::bitcoin::psbt::check_input_utxos;
 use templar_core::bitcoin::wallet::{refuse_frozen_inputs, reject_absurd_fee};
 use templar_core::{CoinChain, WalletManager};
 
 use crate::handlers::bitcoin::io_to_dto;
+use crate::handlers::holds::BtcHolds;
 use crate::handlers::PAYJOIN_DIR;
 use crate::state::AppState;
 use crate::types::{
@@ -211,6 +216,116 @@ fn all_sessions(state: &AppState, wallet_id: &str) -> Result<Vec<SessionFile>, S
     Ok(out)
 }
 
+// ── Reserved coins ───────────────────────────────────────────────────────────
+
+/// The coins a wallet's open payjoin sessions hold: the inputs of every
+/// Original whose session is neither `completed` nor `fallback` and has not
+/// been forgotten. Not frozen coins (the user's list is untouched): they
+/// are left out of automatic selection and refused everywhere else
+/// (`PAYJOIN_RESERVED`), and released when the session settles.
+#[derive(Default)]
+pub(crate) struct Reservations {
+    /// Outpoint (`txid:vout`) → id of the session that holds it.
+    coins: BTreeMap<String, String>,
+    /// Unsigned txids of the proposals waiting for this wallet's
+    /// signatures (`proposal_ready`): signing one is the session's own
+    /// business.
+    proposals: BTreeSet<Txid>,
+}
+
+impl Reservations {
+    /// Every reserved outpoint.
+    pub(crate) fn coins(&self) -> impl Iterator<Item = &String> {
+        self.coins.keys()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.coins.is_empty()
+    }
+
+    pub(crate) fn holds(&self, outpoint: &str) -> bool {
+        templar_core::canonical_outpoint(outpoint).is_some_and(|op| self.coins.contains_key(&op))
+    }
+
+    /// Refuses the first reserved outpoint of `spent`.
+    pub(crate) fn refuse<I, S>(&self, spent: I) -> Result<(), String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        if self.coins.is_empty() {
+            return Ok(());
+        }
+        for op in spent {
+            let Some(op) = templar_core::canonical_outpoint(op.as_ref()) else {
+                continue;
+            };
+            if let Some(id) = self.coins.get(&op) {
+                return Err(tagged(
+                    ERR_PAYJOIN_RESERVED,
+                    format!(
+                        "coin {op} is held by payjoin session {id}; it is released when that \
+                         session completes, falls back or is forgotten"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses a PSBT that spends a reserved coin. `signing`: a proposal a
+    /// session waits to have signed passes (signing is not spending; only
+    /// `payjoin_finish` broadcasts it).
+    pub(crate) fn refuse_psbt(
+        &self,
+        psbt: &PartiallySignedTransaction,
+        signing: bool,
+    ) -> Result<(), String> {
+        if signing && self.proposals.contains(&psbt.unsigned_tx.txid()) {
+            return Ok(());
+        }
+        self.refuse(
+            psbt.unsigned_tx
+                .input
+                .iter()
+                .map(|i| i.previous_output.to_string()),
+        )
+    }
+
+    /// Refuses replacing (RBF, cancel) a transaction an Original spends
+    /// from: the replacement would take the reserved coin away.
+    pub(crate) fn refuse_replacing(&self, txid: &Txid) -> Result<(), String> {
+        let prefix = format!("{txid}:");
+        self.refuse(self.coins.keys().filter(|op| op.starts_with(&prefix)))
+    }
+}
+
+/// The reservations of `wallet_id`'s sessions. An unreadable session file
+/// is skipped (and logged): its coins are not held.
+pub(crate) fn reservations(state: &AppState, wallet_id: &str) -> Reservations {
+    let mut out = Reservations::default();
+    let Ok(files) = all_sessions(state, wallet_id) else {
+        return out;
+    };
+    for file in files.iter().filter(|f| !is_settled(&f.session.state)) {
+        let Ok(original) = WalletManager::psbt_from_base64(&file.original_psbt) else {
+            eprintln!("[payjoin] session {}: unreadable Original", file.session.id);
+            continue;
+        };
+        for txin in &original.unsigned_tx.input {
+            out.coins
+                .insert(txin.previous_output.to_string(), file.session.id.clone());
+        }
+        if file.session.state == PROPOSAL_READY {
+            let proposal = file.session.proposal_psbt.as_deref().unwrap_or_default();
+            if let Ok(p) = WalletManager::psbt_from_base64(proposal) {
+                out.proposals.insert(p.unsigned_tx.txid());
+            }
+        }
+    }
+    out
+}
+
 // ── parse_bitcoin_uri ────────────────────────────────────────────────────────
 
 pub fn parse_uri(state: &AppState, p: &ParseBitcoinUriParams) -> Result<PaymentUriDto, String> {
@@ -277,16 +392,17 @@ fn input_total(psbt: &PartiallySignedTransaction) -> Result<u64, String> {
 }
 
 /// The Original must be this payment, fully signed, spending only this
-/// wallet's unspent, unfrozen coins, at a sane fee. Returns its fee.
+/// wallet's unspent coins, none frozen or held by another session, at a
+/// sane fee. Returns its fee.
 fn verify_original(
     btc: &WalletManager,
     psbt: &PartiallySignedTransaction,
     payee: &bdk::bitcoin::Script,
     amount: u64,
-    frozen: &BTreeSet<String>,
+    holds: &BtcHolds,
 ) -> Result<u64, String> {
     let invalid = |why: String| Err(tagged(ERR_PAYJOIN_INVALID_PSBT, why));
-    refuse_frozen_inputs(psbt, frozen).map_err(|e| e.to_string())?;
+    holds.refuse_psbt(psbt, false)?;
     if psbt.inputs.len() != psbt.unsigned_tx.input.len() || psbt.unsigned_tx.input.is_empty() {
         return invalid("the Original has no inputs or is malformed".into());
     }
@@ -360,19 +476,22 @@ pub fn start(state: &AppState, p: &PayjoinStartParams) -> Result<PayjoinSessionD
             "the address belongs to this wallet",
         ));
     }
-    let frozen = state.frozen_on(CoinChain::Bitcoin);
+    // Coins another open session holds are left out (or refused when
+    // picked): two Originals must never spend the same coin.
+    let holds = BtcHolds::of(state);
 
     let original = match &p.signed_psbt {
         None => {
+            holds.refuse_picked(p.utxos.as_deref())?;
             let mut psbt = btc
                 .create_tx_multi(
                     &[(uri.address.clone(), amount, false)],
                     p.fee_rate,
                     None,
                     p.utxos.clone(),
-                    &frozen,
+                    &holds.left_out(),
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| holds.explain(e))?;
             let finalized = btc.sign(&mut psbt).map_err(|e| e.to_string())?;
             if !finalized {
                 return Err(tagged(
@@ -386,12 +505,13 @@ pub fn start(state: &AppState, p: &PayjoinStartParams) -> Result<PayjoinSessionD
         Some(b64) => {
             let mut psbt = WalletManager::psbt_from_base64(b64)
                 .map_err(|e| tagged(ERR_PAYJOIN_INVALID_PSBT, e))?;
+            holds.refuse_psbt(&psbt, false)?;
             btc.finalize_external(&mut psbt)
                 .map_err(|e| tagged(ERR_PAYJOIN_INVALID_PSBT, e))?;
             psbt
         }
     };
-    let original_fee = verify_original(btc, &original, &payee, amount, &frozen)?;
+    let original_fee = verify_original(btc, &original, &payee, amount, &holds)?;
     let change_index = original
         .unsigned_tx
         .output
@@ -926,4 +1046,82 @@ pub fn completed_txids(state: &AppState) -> BTreeSet<String> {
         .filter(|f| f.session.state == COMPLETED)
         .filter_map(|f| f.session.txid)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use bdk::bitcoin::absolute::LockTime;
+    use bdk::bitcoin::{OutPoint, Transaction, TxIn};
+
+    use super::*;
+
+    const PARENT: &str = "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b";
+
+    fn psbt_spending(outpoints: &[&str]) -> PartiallySignedTransaction {
+        let tx = Transaction {
+            version: 2,
+            lock_time: LockTime::ZERO,
+            input: outpoints
+                .iter()
+                .map(|op| TxIn {
+                    previous_output: OutPoint::from_str(op).unwrap(),
+                    ..Default::default()
+                })
+                .collect(),
+            output: vec![],
+        };
+        PartiallySignedTransaction::from_unsigned_tx(tx).unwrap()
+    }
+
+    fn held(proposal: Option<&PartiallySignedTransaction>) -> Reservations {
+        let mut r = Reservations::default();
+        r.coins
+            .insert(format!("{PARENT}:1"), "00112233aabbccdd".into());
+        if let Some(p) = proposal {
+            r.proposals.insert(p.unsigned_tx.txid());
+        }
+        r
+    }
+
+    #[test]
+    fn a_reserved_coin_is_refused_with_its_session() {
+        let r = held(None);
+        assert!(r.holds(&format!("{}:1", PARENT.to_ascii_uppercase())));
+        assert!(!r.holds(&format!("{PARENT}:0")));
+        let err = r
+            .refuse([format!("{PARENT}:0"), format!("{PARENT}:1")])
+            .unwrap_err();
+        assert!(err.starts_with("PAYJOIN_RESERVED: "), "{err}");
+        assert!(err.contains("00112233aabbccdd"), "{err}");
+        assert!(r.refuse([format!("{PARENT}:2"), "garbage".into()]).is_ok());
+    }
+
+    #[test]
+    fn only_the_sessions_own_proposal_may_be_signed() {
+        let proposal = psbt_spending(&[&format!("{PARENT}:1"), &format!("{}:0", "ab".repeat(32))]);
+        let r = held(Some(&proposal));
+        assert!(
+            r.refuse_psbt(&proposal, true).is_ok(),
+            "signing the proposal"
+        );
+        assert!(r.refuse_psbt(&proposal, false).is_err(), "broadcasting it");
+        let other = psbt_spending(&[&format!("{PARENT}:1")]);
+        assert!(r.refuse_psbt(&other, true).is_err());
+        let unrelated = psbt_spending(&[&format!("{PARENT}:0")]);
+        assert!(r.refuse_psbt(&unrelated, false).is_ok());
+    }
+
+    #[test]
+    fn replacing_the_parent_of_a_reserved_coin_is_refused() {
+        let r = held(None);
+        let err = r
+            .refuse_replacing(&Txid::from_str(PARENT).unwrap())
+            .unwrap_err();
+        assert!(err.starts_with("PAYJOIN_RESERVED: "), "{err}");
+        assert!(r
+            .refuse_replacing(&Txid::from_str(&"ab".repeat(32)).unwrap())
+            .is_ok());
+    }
 }

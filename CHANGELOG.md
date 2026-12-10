@@ -22,7 +22,7 @@ with 0, any release may change the method contract.
   `PAYJOIN_INVALID_URI`, `PAYJOIN_WRONG_NETWORK`, `PAYJOIN_AMOUNT`,
   `PAYJOIN_NEEDS_SIGNED_PSBT`, `PAYJOIN_INVALID_PSBT`,
   `PAYJOIN_NOT_FOUND`, `PAYJOIN_STATE`, `PAYJOIN_BUSY`,
-  `PAYJOIN_NO_RELAY` and `PAYJOIN_ORIGINAL_EXPOSED`.
+  `PAYJOIN_NO_RELAY`, `PAYJOIN_ORIGINAL_EXPOSED` and `PAYJOIN_RESERVED`.
 - `payjoin_step` runs its network round without holding the engine lock,
   so other calls go on while a directory long-polls
   ([Threading](docs/ARCHITECTURE.md#payjoin-rounds-and-the-lock)).
@@ -30,6 +30,14 @@ with 0, any release may change the method contract.
   listed on payjoin.org (`Endpoints::payjoin_ohttp_relays`).
 - `list_activity` rows gain `payjoin: bool`, true for the final
   transaction of a completed payjoin session.
+- Reserved coins: the inputs of an open payjoin session's Original are
+  left out of every Bitcoin builder's automatic selection (sends,
+  previews, unsigned and hardware PSBTs, consolidation, fee bumps, CPFP,
+  peg deposits, a second `payjoin_start`) and refused when picked by hand,
+  named by a PSBT to sign or broadcast, or under an RBF or cancel, with
+  `PAYJOIN_RESERVED`. Held in every state but `completed` and `fallback`,
+  released when the session settles or is forgotten; not frozen coins.
+  `list_utxos` rows gain `reserved: bool`.
 - `templar-core`: `bitcoin::payjoin` (URI parsing, the v1/v2 sender
   rounds, `check_proposal`), `http::send_bytes`,
   `WalletManager::own_utxo` and `restore_own_psbt_data`;

@@ -93,7 +93,7 @@ the HTLC coordinator, public Electrum servers.
 | `HW_UNSUPPORTED: …` | A [hardware] method in a build without `hardware`. |
 | `LIQUID_HW_UNSUPPORTED: …` | A Liquid asset on a Bitcoin-only hardware or air-gap path. |
 | Hardware tags `HWI_MISSING`, `HWI_PERMISSION`, `DEVICE_NOT_READY`, `DEVICE_NOT_FOUND`, `SIGNING_FAILED` | Prefixes of device errors; the text after the tag explains. |
-| Payjoin tags `PAYJOIN_INVALID_URI`, `PAYJOIN_WRONG_NETWORK`, `PAYJOIN_AMOUNT`, `PAYJOIN_NEEDS_SIGNED_PSBT`, `PAYJOIN_INVALID_PSBT`, `PAYJOIN_NOT_FOUND`, `PAYJOIN_STATE`, `PAYJOIN_BUSY`, `PAYJOIN_NO_RELAY`, `PAYJOIN_ORIGINAL_EXPOSED` | Prefixes of payjoin refusals ([Payjoin send](#payjoin-send-bip-78--bip-77)). |
+| Payjoin tags `PAYJOIN_INVALID_URI`, `PAYJOIN_WRONG_NETWORK`, `PAYJOIN_AMOUNT`, `PAYJOIN_NEEDS_SIGNED_PSBT`, `PAYJOIN_INVALID_PSBT`, `PAYJOIN_NOT_FOUND`, `PAYJOIN_STATE`, `PAYJOIN_BUSY`, `PAYJOIN_NO_RELAY`, `PAYJOIN_ORIGINAL_EXPOSED`, `PAYJOIN_RESERVED` | Prefixes of payjoin refusals ([Payjoin send](#payjoin-send-bip-78--bip-77)). `PAYJOIN_RESERVED` also comes from every Bitcoin builder and signer ([Reserved coins](#reserved-coins)). |
 | Order-book tags `BOOK_RATE_LIMITED`, `BOOK_CHAIN_UNREACHABLE`, `BOOK_DUPLICATE`, `BOOK_PUBLISH_DISABLED`, `BOOK_REJECTED`, `BOOK_UNAVAILABLE`, `BOOK_UNREACHABLE` | Prefixes of `swap_publish` refusals ([`swap_publish`](#swap_publish)). |
 
 Hosts should key on the tags, not on the text after them.
@@ -834,7 +834,10 @@ common ones.
 
 Returns: `[{outpoint, amount: int, display_amount, confirmations: u32,
 state: "available" | "frozen" | "dusty" | "unconfirmed", label?, address?,
-ticker?, asset_id?, metadata_source}]`. `address` is the address the coin sits on, on both
+ticker?, asset_id?, metadata_source, reserved: bool}]`. `reserved` is true
+on a Bitcoin coin an open payjoin session holds ([Reserved
+coins](#reserved-coins)): no other transaction may pick it, whatever
+`state` says; always false on Liquid. `address` is the address the coin sits on, on both
 chains and in the wallet's network encoding (absent only for a script with
 no address form): coins that share one are linked on-chain, and a host
 groups them by it. Errors: the chain's side is missing.
@@ -925,7 +928,8 @@ new_fee_rate: f64, new_vsize: int, extra_fee_sats: int,
 effective_fee_rate: f64, total_fee_sats: int}`. Sign the PSBT with
 `sign_psbt`. Errors: `Invalid transaction id: …`; `This transaction cannot
 be sped up with RBF or CPFP`; the reason RBF / CPFP / cancel is not
-possible.
+possible; `PAYJOIN_RESERVED` for an RBF or cancel of a transaction whose
+output an open payjoin session's Original spends.
 
 ### `build_unsigned_psbt`
 
@@ -986,6 +990,7 @@ Every wallet kind can pay this way. A wallet that cannot sign alone
 | `PAYJOIN_BUSY` | A round of this session is still running. |
 | `PAYJOIN_NO_RELAY` | v2: no OHTTP relay is configured outside the directory's own domain. |
 | `PAYJOIN_ORIGINAL_EXPOSED` | `payjoin_forget` after the Original was sent and before either transaction was broadcast. |
+| `PAYJOIN_RESERVED` | A coin an open session holds, picked by hand, named by a PSBT, or under a transaction being replaced ([Reserved coins](#reserved-coins)). |
 
 **PayjoinSession** (`PayjoinSessionDto`): `id: string`, `version: 1 | 2`,
 `state` (below), `address: string` (the payee), `amount_sats: int`,
@@ -1019,6 +1024,42 @@ wallet's coin, an output that pays this wallet).
 | `fallback` | the Original was broadcast | no-op | `PAYJOIN_STATE` | answers its `txid` | yes |
 | `failed` | the receiver refused or sent a proposal that failed a check | no-op | `PAYJOIN_STATE` | broadcasts the Original | only if never sent |
 | `expired` | v2: the receiver's expiry passed before its proposal came | no-op | `PAYJOIN_STATE` | broadcasts the Original | only if never sent |
+
+### Reserved coins
+
+From `payjoin_start` until the session is `completed`, `fallback` or
+forgotten, the inputs of its Original are **reserved**: the receiver may
+still broadcast the Original (or, once signed, the payjoin), so no other
+transaction of this wallet may spend them.
+
+| States that hold their coins | States that release them |
+|---|---|
+| `created`, `waiting`, `proposal_ready`, `failed`, `expired` | `completed`, `fallback`, and a forgotten session |
+
+`failed` and `expired` hold their coins because the receiver may already
+have the Original; they end with `payjoin_fallback` (broadcast it) or, if
+the Original was never sent, `payjoin_forget`. A reserved coin is not a
+frozen coin: the frozen list is untouched, `list_utxos` shows `reserved`
+beside `state`, and nothing needs undoing by hand.
+
+- Automatic selection leaves reserved coins out (every Bitcoin send,
+  preview, unsigned PSBT, hardware send, consolidation, fee bump, CPFP
+  child, peg deposit, and `payjoin_start` itself); a wallet short only
+  because of them says so (`… coins held by an open payjoin session are
+  left out …`).
+- A reserved coin picked by hand (`utxos`, consolidation `outpoints`), or
+  spent by a PSBT handed to `sign_psbt`, `sign_psbt_hw`,
+  `broadcast_signed_psbt` or `payjoin_start` (`signed_psbt`), is refused
+  with `PAYJOIN_RESERVED: coin <outpoint> is held by payjoin session
+  <id>; …`. So is replacing (RBF, cancel) a transaction whose output an
+  Original spends; `list_activity` shows no RBF or cancel for it.
+- Exempt: the session's own `payjoin_finish` and `payjoin_fallback`, and
+  signing (not broadcasting) the `proposal_psbt` of a `proposal_ready`
+  session through `sign_psbt` or `sign_psbt_hw`.
+
+The release is immediate: until the next sync the wallet still lists the
+coin, now spent by the broadcast transaction, as unspent (as after any
+send).
 
 Sessions are kept per wallet and network, one file each
 (`<data root>/payjoin/<wallet id>/<id>.json`; see
@@ -1061,13 +1102,15 @@ Without `signed_psbt` the Original is built like `send_transaction`
 (frozen coins left out, RBF signalled) and signed with the keys on this
 device. With it, the PSBT must be fully signed (it is finalized here),
 pay the URI's address exactly the amount once, and spend only unspent,
-unfrozen coins of this wallet. The engine offers the receiver, from the
+unfrozen coins of this wallet that no other session holds. The engine offers the receiver, from the
 change output, at most the Original's fee rate times one input's weight
 toward the extra fee (nothing when there is no change), and honours
 `pjos=0` in both versions.
 
-Returns: **PayjoinSession**. Errors: the tags above; insufficient funds,
-frozen coins, fee rate (as `send_transaction`).
+Returns: **PayjoinSession**; its Original's coins are now reserved.
+Errors: the tags above (`PAYJOIN_RESERVED` for a coin another session
+holds); insufficient funds, frozen coins, fee rate (as
+`send_transaction`).
 
 ### `payjoin_step`
 
@@ -1160,7 +1203,8 @@ Returns: `[PayjoinSession]`.
 
 ### `payjoin_forget`
 
-**[payjoin]**, *opens*. Delete a session's record. Allowed before the
+**[payjoin]**, *opens*. Delete a session's record and release its
+coins. Allowed before the
 Original has left this device (`original_exposed: false`) and once a
 transaction was broadcast (`completed`, `fallback`). In between it is
 refused with `PAYJOIN_ORIGINAL_EXPOSED`: the receiver holds a fully

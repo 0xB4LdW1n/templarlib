@@ -8,6 +8,7 @@ pub mod backup;
 pub mod bitcoin;
 pub mod cross_swaps;
 pub mod history;
+pub(crate) mod holds;
 pub mod hw;
 pub mod liquid;
 #[cfg(feature = "payjoin")]

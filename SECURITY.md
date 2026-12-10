@@ -32,7 +32,7 @@ Particularly interesting:
   to another (`crates/templar-core/src/bitcoin/psbt.rs`,
   `crates/templar-core/src/liquid/pset.rs`, the `inspect_*` and `sign_*`
   methods);
-- spending a frozen coin, or making the library sign for a coin or a key it
+- spending a frozen coin or a coin an open payjoin session holds, or making the library sign for a coin or a key it
   should not, sign one of its inputs with a sighash type other than
   SIGHASH_ALL, or sign a taproot input at all — the wallet does not sign
   taproot inputs on Liquid (`refuse_unsafe_signing` in
@@ -96,6 +96,20 @@ id, its state, the endpoint's scheme and host, and txids. A session file
 holds the signed Original and, for v2, the HPKE key that decrypts the
 receiver's reply; no wallet key. It is written owner-only, like every
 store, and is not sealed by the vault.
+
+**Reserved coins.** While a session can still end with either
+transaction on chain, the Original's coins are reserved: no other
+transaction of the wallet may spend them (`PAYJOIN_RESERVED`), so a
+receiver that broadcasts the Original late never meets a double spend
+from the sender's side. They are released only when the session is
+`completed` or `fallback`, or forgotten before the Original left the
+device. A v2 session forgotten after its Original was posted would leave
+the receiver holding a fully signed Original that it can broadcast at any
+time (inherent to BIP 77 and BIP 78) while the wallet believed the coins
+free; releasing them then is unsafe, which is why `payjoin_forget`
+refuses it (`PAYJOIN_ORIGINAL_EXPOSED`) and the only exits are
+`payjoin_finish` and `payjoin_fallback`. A session file that cannot be
+read holds nothing (it is skipped and logged).
 
 **The fallback guarantee.** `payjoin_start` signs and stores the
 Original before anything is sent, and keeps it until the session settles.

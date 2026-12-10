@@ -210,11 +210,8 @@ pub fn sign_psbt_hw(
     // the amounts the device's signature commits to.
     let psbt = WalletManager::psbt_from_base64(psbt_base64.trim()).map_err(|e| e.to_string())?;
     templar_core::check_input_utxos(&psbt).map_err(|e| e.to_string())?;
-    templar_core::bitcoin::wallet::refuse_frozen_inputs(
-        &psbt,
-        &state.frozen_on(templar_core::CoinChain::Bitcoin),
-    )
-    .map_err(|e| e.to_string())?;
+    // Frozen coins, and coins an open payjoin holds (its proposal passes).
+    crate::handlers::holds::BtcHolds::of(state).refuse_psbt(&psbt, true)?;
     let descriptor = state
         .active_wallet_id
         .as_deref()

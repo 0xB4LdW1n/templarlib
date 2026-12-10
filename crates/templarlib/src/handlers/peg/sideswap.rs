@@ -551,6 +551,7 @@ pub(super) fn fund(
             view.broadcast_raw(&bytes).map_err(s)?;
         } else {
             let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
+            let holds = crate::handlers::holds::BtcHolds::of(state);
             let amount = o.order.deposit_expected_sats;
             let mut psbt = btc
                 .create_tx_multi(
@@ -558,9 +559,15 @@ pub(super) fn fund(
                     fee_rate.unwrap_or(DEFAULT_DEPOSIT_FEE_RATE),
                     None,
                     None,
-                    &state.frozen_on(CoinChain::Bitcoin),
+                    &holds.left_out(),
                 )
-                .map_err(|e| super::build_failure(e, &super::chain_names(state), "the deposit"))?;
+                .map_err(|e| {
+                    super::build_failure(
+                        holds.relabel(e),
+                        &super::chain_names(state),
+                        "the deposit",
+                    )
+                })?;
             if !btc.sign(&mut psbt).map_err(s)? {
                 return Err("The deposit could not be fully signed by this wallet.".into());
             }
