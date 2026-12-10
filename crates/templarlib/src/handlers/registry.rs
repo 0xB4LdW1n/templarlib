@@ -780,6 +780,25 @@ pub fn delete_wallet(state: &mut AppState, wallet_id: &str) -> Result<(), String
 
     // Best-effort cleanup after the registry write succeeded: the entry is
     // gone either way, and a leftover sled dir is only a cache.
+    if removed.is_some()
+        && !wallet_id.is_empty()
+        && wallet_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        // Its payjoin sessions, on either Bitcoin network.
+        for root in [
+            state.data_dir.clone(),
+            templar_core::BitcoinBackend::regtest("").data_root(&state.data_dir),
+        ] {
+            let path = root.join(crate::handlers::PAYJOIN_DIR).join(wallet_id);
+            match std::fs::remove_dir_all(&path) {
+                Ok(()) => eprintln!("[delete_wallet] removed {}", path.display()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => eprintln!("[delete_wallet] could not remove {}: {e}", path.display()),
+            }
+        }
+    }
     if let Some(entry) = removed {
         if let Some(dir) = bdk_db_dir(&state.data_dir, &entry) {
             if state

@@ -31,7 +31,7 @@ application state (the open wallet, the vault, the registry) goes in
 |---|---|
 | `src/lib.rs` | `TemplarLib` (the public facade), `METHODS` (every accepted method name), the mutex. |
 | `src/dispatch.rs` | `dispatch()` wraps every result in `{"ok": …}` / `{"err": "…"}`. `try_dispatch()` answers `version` first, then fails every other call with the startup error if there is one, then routes by name: it deserializes the parameters into a DTO, opens the wallet when the method needs it (`ensure_wallet_open`), applies the network and asset guards, and calls a handler. |
-| `src/handlers/` | The workflows, one module per area: `vault`, `registry`, `wallet_ops` (open, sync), `bitcoin` (dashboard, addresses, activity, UTXOs, sends, PSBT), `liquid` (network, sends, PSET, assets, the protocol methods), `hw` (USB devices, HWI, watch-only and hardware wallets), `backup`, `history`, `peg`, `swaps` (LiquiDEX), `cross_swaps` (BTC ↔ Liquid HTLC). |
+| `src/handlers/` | The workflows, one module per area: `vault`, `registry`, `wallet_ops` (open, sync), `bitcoin` (dashboard, addresses, activity, UTXOs, sends, PSBT), `liquid` (network, sends, PSET, assets, the protocol methods), `hw` (USB devices, HWI, watch-only and hardware wallets), `backup`, `history`, `peg`, `swaps` (LiquiDEX), `cross_swaps` (BTC ↔ Liquid HTLC), `payjoin` (payjoin send sessions, over `templar_core::bitcoin::payjoin`). |
 | `src/state.rs` | `AppState`: everything one engine holds between calls. |
 | `src/types.rs` | Request and response DTOs shared with hosts. Some handler-local DTOs live in their handler module (`peg`, `swaps`, `cross_swaps`, `history`, `backup`). |
 | `src/contract_tests.rs` | Offline tests that drive `dispatch()` and assert the JSON keys hosts read. |
@@ -111,6 +111,7 @@ One `AppState` per engine, created by `TemplarLib::new()` or
 | `book_assets` | The active order book's asset registry (display names), loaded from `book_assets.json` when the book or the network changes (`handlers::asset_names`). |
 | `startup_error` | A fatal init condition: another process holds the data directory, or the registry cannot be read. Every call except `version` fails with it, so nothing can save over the data on disk. |
 | `verify_failures`, `verify_lockout_until` | The throttle on `verify_vault_passphrase`. |
+| `payjoin_inflight` | Payjoin sessions whose network round is running outside the lock (with `payjoin`). |
 | `_instance_lock` | An exclusive advisory lock on `<data_dir>/app.lock`, held for the engine's lifetime. |
 
 Only one wallet is open at a time. Methods that take a `wallet_id` open it
@@ -132,6 +133,38 @@ poisoned mutex and goes on: one bad call must not lock the user out. The
 workspace builds with `panic = "unwind"` in release so that a host can
 contain a panic with `catch_unwind` (the wallet's FFI crate does); a host
 built with `panic = "abort"` turns any panic into a process exit.
+
+### Payjoin rounds and the lock
+
+`payjoin_step` is the one call that does not hold the lock while it waits
+on the network. A v2 round long-polls a payjoin directory, which holds an
+empty poll up to 30 s, and a host polls every few seconds while the user
+waits: inside the lock that would stop every other call (balance, history,
+another send) for the whole round. `TemplarLib::call` therefore routes it
+to `handlers::payjoin::step_unlocked`, which
+
+1. under the lock: applies the startup-error gate, opens the wallet,
+   refuses a session that already has a round running (`PAYJOIN_BUSY`),
+   loads the session file, and either answers at once (nothing to send,
+   expired, closed) or builds the round's request (the crate's sender
+   state is plain data) and marks the session in flight;
+2. without the lock: sends the request (`templar_core::http`, no
+   redirects, a bounded answer, 30 s or 45 s);
+3. under the lock again: clears the mark, reloads the session file and
+   applies the answer, unless the file's revision changed meanwhile
+   (`payjoin_fallback`, `payjoin_forget`, the wallet deleted), in which
+   case the answer is dropped. A received proposal is checked against the
+   wallet only if that wallet is still the open one; otherwise it is kept
+   and checked by the next `payjoin_step`.
+
+Nothing in step 2 touches a `WalletManager`, `AppState` or a sled
+database, and no thread is spawned: the HTTP request runs on the host's
+calling thread, so CLAUDE.md §1's rule that only `TemplarLib::call`
+reaches a wallet, under the lock, still holds; what changes is that this
+call releases the lock between its two halves. A panic while sending
+clears the in-flight mark (a drop guard). The `dispatch` route of
+`payjoin_step`, used by the contract tests, runs the same three steps
+inside the lock.
 
 ## Storage
 
@@ -156,6 +189,7 @@ Everything lives under the data directory. Which directory:
 | `bdk_sw_<fingerprint>/`, `bdk_ms_<wallet id>/`, `bdk_hw_db/`, `bdk_watchonly_db/` | BDK sled databases (addresses, transactions, sync state). | no |
 | LWK cache directories | `Wollet` persistence per network and descriptor; a cache, rebuilt when inconsistent. | no |
 | `peg_orders.json`, `swap_offers.json`, `atomic_swaps.json` | Peg orders (addresses, txids, a peg-in's claim script and derivation index, signed transactions kept until they are seen on chain), the wallet's own LiquiDEX offers, HTLC swap records. | no keys (swap keys and the maker's preimage are re-derived from the seed when needed) |
+| `payjoin/<wallet id>/<session id>.json` (testnet), `bitcoin-regtest/payjoin/…` (regtest) | One payjoin send session each (with `payjoin`): the public session object, the signed Original (the fallback), the fee terms, the crate's sender state (v1: the sender; v2: its event log, with the HPKE reply key that decrypts the receiver's answer) and a revision number. Deleted with the wallet. | no wallet keys; the Original is a signed transaction |
 | `book_assets.json` | The asset registries of the order books this engine has read (ticker, name, precision per asset id), keyed by book origin and network, at most 16; re-checked like a fresh answer when loaded; regtest entries dropped with a lab reset. | no |
 | `hwi/`, `venv/` | An HWI binary or virtualenv a host installed (with `hardware`). | no |
 
@@ -360,16 +394,27 @@ Bitcoin chain view, claim-evidence checks), `LiquidChain::fed_peg` and
   written to the order before its broadcast and rebroadcast as is on a
   retry, so a lost answer never pays twice.
 
+- Payjoin (with `payjoin`): a v1 receiver's own `pj=` HTTPS endpoint, as
+  the URI names it. v2: the receiver's directory (from the URI), reached
+  only through an OHTTP relay from `Endpoints::payjoin_ohttp_relays`:
+  `TEMPLAR_PAYJOIN_OHTTP_RELAYS` (comma-separated http(s) URLs) > the
+  operators listed on payjoin.org/mailroom (`pj.bobspacebkk.com`,
+  `pj.pow.plan-b.foundation`, `payjoin.lab.vinteum.org`). A test-server
+  profile names no relay. A round never uses a relay of the directory's
+  own registrable domain, starts from a random relay per session, and
+  moves to the next one after a round that did not get through.
+
 ## Features
 
 | Feature | Default | With it off |
 |---|---|---|
 | `hardware` | on | No USB stack in the build (no hidapi, serialport, Ledger client, `lwk_jade`, CBOR dialect, and no libudev on Linux). The 14 USB methods stay in `METHODS` and answer `HW_UNSUPPORTED: …`; `hwi_status` answers `hardware_supported: false`. QR air-gap signing, watch-only wallets and `derive_liquid_descriptor` remain. |
 | `protocol` | on | No `templar_core::liquid::protocol`, and `get_protocol_escrow_xpub`, `protocol_check_pset`, `protocol_is_check_pset` are absent from `METHODS` and from dispatch. |
+| `payjoin` | on | No `payjoin` crate and no `templar_core::bitcoin::payjoin`; `parse_bitcoin_uri` and the six `payjoin_*` methods are absent from `METHODS` and from dispatch. `list_activity` still has `payjoin` (always false), and `delete_wallet` still removes a wallet's session files. |
 
 `templarlib`'s features forward to `templar-core`'s
 (`protocol = ["templar-core/protocol"]`, `hardware =
-["templar-core/hardware"]`), and `templarlib` depends on `templar-core`
+["templar-core/hardware"]`, `payjoin = ["templar-core/payjoin"]`), and `templarlib` depends on `templar-core`
 with `default-features = false`, so turning a feature off on `templarlib`
 really removes it. The Android build of the wallet uses `protocol` without
 `hardware`. Why the protocol side is a feature:

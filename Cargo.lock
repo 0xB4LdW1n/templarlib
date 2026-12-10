@@ -3188,10 +3188,13 @@ name = "templarlib"
 version = "0.4.0"
 dependencies = [
  "bdk",
+ "bhttp",
+ "bitcoin-ohttp",
  "dirs-next",
  "fs2",
  "hex",
  "lwk_wollet",
+ "payjoin",
  "reqwest",
  "serde",
  "serde_json",

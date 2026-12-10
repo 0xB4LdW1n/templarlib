@@ -7,6 +7,34 @@ with 0, any release may change the method contract.
 
 ## [Unreleased]
 
+### Added
+
+- Payjoin send, BIP 78 (v1) and BIP 77 (v2), behind the new default
+  feature `payjoin` (both crates; `payjoin` crate 1.3, no async runtime):
+  `parse_bitcoin_uri`, `payjoin_start`, `payjoin_step`, `payjoin_finish`,
+  `payjoin_fallback`, `payjoin_list`, `payjoin_forget`. A session signs and
+  stores the Original first, makes one network round per `payjoin_step`,
+  checks the receiver's proposal (the crate's checklist plus the wallet's
+  own), and ends with the payjoin or the Original broadcast. Every wallet
+  kind can use it: the Original and the proposal may be signed elsewhere
+  (`signed_psbt`). Sessions are stored per wallet and network under the
+  data directory and removed with the wallet. Refusals are tagged
+  `PAYJOIN_INVALID_URI`, `PAYJOIN_WRONG_NETWORK`, `PAYJOIN_AMOUNT`,
+  `PAYJOIN_NEEDS_SIGNED_PSBT`, `PAYJOIN_INVALID_PSBT`,
+  `PAYJOIN_NOT_FOUND`, `PAYJOIN_STATE`, `PAYJOIN_BUSY`,
+  `PAYJOIN_NO_RELAY` and `PAYJOIN_ORIGINAL_EXPOSED`.
+- `payjoin_step` runs its network round without holding the engine lock,
+  so other calls go on while a directory long-polls
+  ([Threading](docs/ARCHITECTURE.md#payjoin-rounds-and-the-lock)).
+- OHTTP relays for v2: `TEMPLAR_PAYJOIN_OHTTP_RELAYS`, else the operators
+  listed on payjoin.org (`Endpoints::payjoin_ohttp_relays`).
+- `list_activity` rows gain `payjoin: bool`, true for the final
+  transaction of a completed payjoin session.
+- `templar-core`: `bitcoin::payjoin` (URI parsing, the v1/v2 sender
+  rounds, `check_proposal`), `http::send_bytes`,
+  `WalletManager::own_utxo` and `restore_own_psbt_data`;
+  `reject_absurd_fee` is public.
+
 ## [0.4.0] — 2026-11-19
 
 ### Changed

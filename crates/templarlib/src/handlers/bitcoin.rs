@@ -321,6 +321,17 @@ fn get_recent_activity(state: &AppState) -> Result<Vec<RecentActivityDto>, Strin
 /// newest transaction in the wallet to 1970 and buries it under years of
 /// history — the transaction the user just broadcast is the one they are
 /// looking for.
+/// Txids of the open wallet's completed payjoins (`TransactionDto::payjoin`).
+fn completed_payjoins(state: &AppState) -> std::collections::BTreeSet<String> {
+    #[cfg(feature = "payjoin")]
+    return crate::handlers::payjoin::completed_txids(state);
+    #[cfg(not(feature = "payjoin"))]
+    {
+        let _ = state;
+        std::collections::BTreeSet::new()
+    }
+}
+
 fn newest_first(a_ts: i64, a_conf: u32, b_ts: i64, b_conf: u32) -> std::cmp::Ordering {
     match (a_conf == 0, b_conf == 0) {
         (true, false) => std::cmp::Ordering::Less,
@@ -391,6 +402,7 @@ pub fn list_transactions(state: &AppState) -> Result<Vec<TransactionDto>, String
         let txs = btc.list_transactions().map_err(|e| e.to_string())?;
         let frozen = state.frozen_on(CoinChain::Bitcoin);
         let (can_authorize, signer_reason) = fee_bump_signer_capability(state);
+        let payjoins = completed_payjoins(state);
         for tx in txs {
             let net = tx.received as i64 - tx.sent as i64;
             let direction = if net >= 0 { "incoming" } else { "outgoing" };
@@ -418,8 +430,10 @@ pub fn list_transactions(state: &AppState) -> Result<Vec<TransactionDto>, String
             } else {
                 None
             };
+            let txid = tx.txid.to_string();
             result.push(TransactionDto {
-                txid: tx.txid.to_string(),
+                payjoin: payjoins.contains(&txid),
+                txid,
                 direction: direction.to_string(),
                 chain: "bitcoin".to_string(),
                 amount,
@@ -489,6 +503,7 @@ pub fn list_transactions(state: &AppState) -> Result<Vec<TransactionDto>, String
                         fiat_estimate: None,
                         asset_id: Some(asset_id.clone()),
                         metadata_source: source.to_string(),
+                        payjoin: false,
                     });
                 }
             }
@@ -914,7 +929,7 @@ fn liquid_delta_rows(
 /// triples. A MAX recipient drains the remainder, so its amount is ignored.
 pub type BtcOutputs = Vec<(String, u64, bool)>;
 
-fn io_to_dto(io: templar_core::TxPreviewIo) -> TxIoDto {
+pub(crate) fn io_to_dto(io: templar_core::TxPreviewIo) -> TxIoDto {
     TxIoDto {
         outpoint: io.outpoint,
         address: io.address,

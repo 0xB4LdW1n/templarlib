@@ -120,6 +120,16 @@ pub struct AppState {
     pub verify_failures: u32,
     /// When set, `verify` refuses outright until this instant.
     pub verify_lockout_until: Option<std::time::Instant>,
+    /// Payjoin sessions whose network round is running outside the engine
+    /// lock (`handlers::payjoin::step_unlocked`): one round per session.
+    #[cfg(feature = "payjoin")]
+    pub payjoin_inflight: BTreeSet<String>,
+    /// A test's stand-in for the payjoin HTTP round.
+    #[cfg(all(test, feature = "payjoin"))]
+    pub payjoin_transport: Option<crate::handlers::payjoin::Transport>,
+    /// A test's stand-in for the network a payjoin session broadcasts to.
+    #[cfg(all(test, feature = "payjoin"))]
+    pub payjoin_broadcast: Option<crate::handlers::payjoin::Broadcaster>,
     /// Exclusive advisory lock on `<data_dir>/app.lock`, held for the process
     /// lifetime. Two instances sharing one data dir would silently overwrite
     /// each other's registry (last writer wins = deleted wallets).
@@ -376,6 +386,12 @@ impl AppState {
             startup_error,
             verify_failures: 0,
             verify_lockout_until: None,
+            #[cfg(feature = "payjoin")]
+            payjoin_inflight: BTreeSet::new(),
+            #[cfg(all(test, feature = "payjoin"))]
+            payjoin_transport: None,
+            #[cfg(all(test, feature = "payjoin"))]
+            payjoin_broadcast: None,
             _instance_lock: instance_lock,
         };
         // A profile refreshed by a run that crashed before dropping the old
@@ -735,6 +751,12 @@ impl AppState {
             startup_error,
             verify_failures: 0,
             verify_lockout_until: None,
+            #[cfg(feature = "payjoin")]
+            payjoin_inflight: BTreeSet::new(),
+            #[cfg(all(test, feature = "payjoin"))]
+            payjoin_transport: None,
+            #[cfg(all(test, feature = "payjoin"))]
+            payjoin_broadcast: None,
             _instance_lock: instance_lock,
         }
     }

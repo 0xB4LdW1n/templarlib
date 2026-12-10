@@ -9,6 +9,8 @@ use crate::handlers::cross_swaps;
 use crate::handlers::history;
 use crate::handlers::hw;
 use crate::handlers::liquid;
+#[cfg(feature = "payjoin")]
+use crate::handlers::payjoin;
 use crate::handlers::peg;
 use crate::handlers::registry as reg;
 use crate::handlers::swaps;
@@ -33,6 +35,10 @@ use crate::types::{
 use crate::types::{
     HwFingerprintParams, ImportHwWalletParams, ImportJadeLiquidParams, SetHwiPathParams,
     SignPsbtHwParams, VerifyHwAddressParams,
+};
+#[cfg(feature = "payjoin")]
+use crate::types::{
+    ParseBitcoinUriParams, PayjoinFinishParams, PayjoinIdParams, PayjoinStartParams,
 };
 #[cfg(feature = "protocol")]
 use crate::types::{ProtocolCheckParams, ProtocolIsCheckParams};
@@ -618,6 +624,65 @@ fn try_dispatch(state: &mut AppState, method: &str, params: &Value) -> Result<Va
                 .map(|v| serde_json::to_value(v).unwrap())
         }
 
+        // ── Payjoin send (BIP 78 / BIP 77) ───────────────────────────────────
+        // Reading a URI needs no wallet, only the network it must belong to.
+        #[cfg(feature = "payjoin")]
+        "parse_bitcoin_uri" => {
+            let p: ParseBitcoinUriParams =
+                serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
+            payjoin::parse_uri(state, &p).map(|v| serde_json::to_value(v).unwrap())
+        }
+
+        #[cfg(feature = "payjoin")]
+        "payjoin_start" => {
+            let p: PayjoinStartParams =
+                serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
+            ensure_wallet_open(state, &p.wallet_id)?;
+            payjoin::start(state, &p).map(|v| serde_json::to_value(v).unwrap())
+        }
+
+        // `TemplarLib::call` runs this round outside the engine lock
+        // (`payjoin::step_unlocked`); this arm runs the same round inside it.
+        #[cfg(feature = "payjoin")]
+        "payjoin_step" => {
+            let p: PayjoinIdParams =
+                serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
+            ensure_wallet_open(state, &p.wallet_id)?;
+            payjoin::step_locked(state, &p).map(|v| serde_json::to_value(v).unwrap())
+        }
+
+        #[cfg(feature = "payjoin")]
+        "payjoin_finish" => {
+            let p: PayjoinFinishParams =
+                serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
+            ensure_wallet_open(state, &p.wallet_id)?;
+            payjoin::finish(state, &p)
+        }
+
+        #[cfg(feature = "payjoin")]
+        "payjoin_fallback" => {
+            let p: PayjoinIdParams =
+                serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
+            ensure_wallet_open(state, &p.wallet_id)?;
+            payjoin::fallback(state, &p)
+        }
+
+        #[cfg(feature = "payjoin")]
+        "payjoin_list" => {
+            let p: WalletIdParams =
+                serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
+            ensure_wallet_open(state, &p.wallet_id)?;
+            payjoin::list(state, &p.wallet_id).map(|v| serde_json::to_value(v).unwrap())
+        }
+
+        #[cfg(feature = "payjoin")]
+        "payjoin_forget" => {
+            let p: PayjoinIdParams =
+                serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
+            ensure_wallet_open(state, &p.wallet_id)?;
+            payjoin::forget(state, &p).map(|_| Value::Null)
+        }
+
         // ── Liquid asset operations ───────────────────────────────────────────
         "issue_asset" => {
             let p: IssueAssetParams =
@@ -981,7 +1046,7 @@ fn try_dispatch(state: &mut AppState, method: &str, params: &Value) -> Result<Va
     }
 }
 
-fn ensure_wallet_open(state: &mut AppState, wallet_id: &str) -> Result<(), String> {
+pub(crate) fn ensure_wallet_open(state: &mut AppState, wallet_id: &str) -> Result<(), String> {
     if state.active_wallet_id.as_deref() != Some(wallet_id) {
         wallet_ops::open_wallet(state, wallet_id)?;
     }

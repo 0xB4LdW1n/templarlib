@@ -90,6 +90,20 @@ pub const METHODS: &[&str] = &[
     "sign_psbt_hw",
     "build_unsigned_psbt",
     "broadcast_signed_psbt",
+    #[cfg(feature = "payjoin")]
+    "parse_bitcoin_uri",
+    #[cfg(feature = "payjoin")]
+    "payjoin_start",
+    #[cfg(feature = "payjoin")]
+    "payjoin_step",
+    #[cfg(feature = "payjoin")]
+    "payjoin_finish",
+    #[cfg(feature = "payjoin")]
+    "payjoin_fallback",
+    #[cfg(feature = "payjoin")]
+    "payjoin_list",
+    #[cfg(feature = "payjoin")]
+    "payjoin_forget",
     "issue_asset",
     "reissue_asset",
     "burn_asset",
@@ -158,6 +172,14 @@ impl TemplarLib {
     /// Responses are `{"ok": value}` or `{"err": "message"}`. The same
     /// contract is consumed by Flutter and the terminal client.
     pub fn call(&self, method: &str, params: &Value) -> Value {
+        // A payjoin round waits on a receiver or a directory for up to 45 s.
+        // It takes the lock only to build its request and to read the
+        // answer, and touches no wallet in between, so other calls are not
+        // held up (docs/ARCHITECTURE.md, "Payjoin rounds and the lock").
+        #[cfg(feature = "payjoin")]
+        if method == "payjoin_step" {
+            return handlers::payjoin::step_unlocked(&self.state, params);
+        }
         match self.state.lock() {
             Ok(mut state) => dispatch::dispatch(&mut state, method, params),
             Err(poisoned) => {

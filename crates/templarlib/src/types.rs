@@ -575,6 +575,10 @@ pub struct TransactionDto {
     /// Who named the asset (see `AssetBalanceDto::metadata_source`).
     #[serde(default = "from_wallet")]
     pub metadata_source: String,
+    /// The transaction is the final one of a completed payjoin session of
+    /// this wallet (`payjoin_finish`).
+    #[serde(default)]
+    pub payjoin: bool,
 }
 
 #[derive(Deserialize, Debug)]
@@ -1177,4 +1181,130 @@ pub struct ValidateCosignerKeyParams {
 pub struct UrDecodePartsParams {
     /// Every QR payload scanned so far, in any order (fountain-coded).
     pub parts: Vec<String>,
+}
+
+// ── Payjoin send (BIP 78 / BIP 77) ───────────────────────────────────────────
+
+#[derive(Deserialize, Debug)]
+pub struct ParseBitcoinUriParams {
+    pub uri: String,
+}
+
+/// A payment request read by `parse_bitcoin_uri`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct PaymentUriDto {
+    pub address: String,
+    pub amount_sats: Option<i64>,
+    pub label: Option<String>,
+    pub message: Option<String>,
+    /// The URI's payjoin endpoint; null for a plain payment.
+    pub payjoin: Option<PayjoinUriDto>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct PayjoinUriDto {
+    /// 1 (BIP 78) | 2 (BIP 77).
+    pub version: u8,
+    /// Scheme and host of the receiver (v1) or its directory (v2).
+    pub endpoint: String,
+    /// Unix seconds after which a v2 receiver stops listening; null for v1.
+    pub expires_at: Option<i64>,
+    /// Whether the receiver may replace or lower its own output.
+    pub output_substitution: bool,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct PayjoinStartParams {
+    pub wallet_id: String,
+    pub uri: String,
+    /// sat/vB for the Original; also the lowest rate the payjoin may have.
+    pub fee_rate: f32,
+    /// Required when the URI has no amount; must match it when it has one.
+    #[serde(default)]
+    pub amount_sats: Option<i64>,
+    /// Coin control for the Original, as in `send_transaction`.
+    #[serde(default)]
+    pub utxos: Option<Vec<String>>,
+    /// An Original signed elsewhere (hardware, air gap, cosigners).
+    #[serde(default)]
+    pub signed_psbt: Option<String>,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct PayjoinIdParams {
+    pub wallet_id: String,
+    pub id: String,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct PayjoinFinishParams {
+    pub wallet_id: String,
+    pub id: String,
+    /// The proposal signed elsewhere; none = sign with the wallet's keys.
+    #[serde(default)]
+    pub signed_psbt: Option<String>,
+}
+
+/// One input or output of a payjoin proposal: the `preview_transaction`
+/// shape plus whether it is this wallet's.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct PayjoinIoDto {
+    #[serde(flatten)]
+    pub io: TxIoDto,
+    /// Input: one of this wallet's coins. Output: pays this wallet.
+    pub is_mine: bool,
+}
+
+/// The receiver's proposal as the user reviews it before signing.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct PayjoinProposalDto {
+    pub inputs: Vec<PayjoinIoDto>,
+    pub outputs: Vec<PayjoinIoDto>,
+    /// Inputs the receiver added.
+    pub receiver_inputs: i64,
+    /// Fee of the payjoin transaction.
+    pub fee_sats: i64,
+    /// `fee_sats` minus the Original's fee.
+    pub fee_delta_sats: i64,
+    /// What leaves this wallet: its inputs minus the outputs that pay it
+    /// (the payment and the share of the fee it pays).
+    pub amount_sats: i64,
+}
+
+/// A payjoin send session (`payjoin_start`, `payjoin_step`, …).
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct PayjoinSessionDto {
+    pub id: String,
+    /// 1 (BIP 78) | 2 (BIP 77).
+    pub version: u8,
+    /// "created" | "waiting" | "proposal_ready" | "completed" | "fallback"
+    /// | "failed" | "expired".
+    pub state: String,
+    pub address: String,
+    pub amount_sats: i64,
+    pub fee_rate: f64,
+    /// Unix seconds.
+    pub created_at: i64,
+    /// Unix seconds; null for v1.
+    pub expires_at: Option<i64>,
+    /// Scheme and host of the receiver (v1) or its directory (v2).
+    pub endpoint: String,
+    pub original_txid: String,
+    pub original_fee_sats: i64,
+    /// Base64 proposal, receiver inputs finalized, this wallet's unsigned
+    /// with their data restored (state `proposal_ready` and later).
+    pub proposal_psbt: Option<String>,
+    pub proposal: Option<PayjoinProposalDto>,
+    /// The broadcast transaction: the payjoin (`completed`) or the
+    /// Original (`fallback`).
+    pub txid: Option<String>,
+    /// Why the last round did not get through (the session is unchanged).
+    pub last_error: Option<String>,
+    /// Why the session failed or expired.
+    pub reason: Option<String>,
+    /// The Original has left this device (a round was sent): the receiver
+    /// may broadcast it at any time, so the session can no longer be
+    /// forgotten until it is `completed` or `fallback`.
+    #[serde(default)]
+    pub original_exposed: bool,
 }

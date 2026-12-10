@@ -1,0 +1,929 @@
+//! Payjoin send sessions (BIP 78 v1, BIP 77 v2): `parse_bitcoin_uri` and
+//! the `payjoin_*` methods, over `templar_core::bitcoin::payjoin`.
+//!
+//! A session is one JSON file, `<bitcoin data root>/payjoin/<wallet id>/
+//! <session id>.json` (written whole, temp file then rename): the public
+//! session object, the signed Original (the fallback), the fee terms, the
+//! protocol state (the v1 sender or the v2 event log) and a revision
+//! number. It holds no wallet secret; the v2 log holds the HPKE key that
+//! decrypts the receiver's reply.
+//!
+//! A session can be forgotten
+//! before its Original leaves the device, or once one of the two
+//! transactions was broadcast; in between the only exits are
+//! `payjoin_finish` and `payjoin_fallback` (`PAYJOIN_ORIGINAL_EXPOSED`).
+//!
+//! `payjoin_step` makes one network round. [`crate::TemplarLib::call`] runs
+//! that round outside the engine mutex ([`step_unlocked`]): the request is
+//! built under the lock, sent without it, and its answer read under the
+//! lock again. Nothing outside the lock touches a wallet or `AppState`; a
+//! session whose file changed meanwhile (fallback, forget, wallet deleted)
+//! drops the answer. One round per session at a time
+//! (`AppState::payjoin_inflight`).
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use bdk::bitcoin::psbt::PartiallySignedTransaction;
+use bdk::bitcoin::{OutPoint, Transaction};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use templar_core::bitcoin::payjoin::{
+    self as pj, OriginalTerms, PrepareError, StepOutcome, ERR_PAYJOIN_AMOUNT, ERR_PAYJOIN_BUSY,
+    ERR_PAYJOIN_INVALID_PSBT, ERR_PAYJOIN_INVALID_URI, ERR_PAYJOIN_NEEDS_SIGNED_PSBT,
+    ERR_PAYJOIN_NOT_FOUND, ERR_PAYJOIN_NO_RELAY, ERR_PAYJOIN_ORIGINAL_EXPOSED, ERR_PAYJOIN_STATE,
+};
+use templar_core::bitcoin::psbt::check_input_utxos;
+use templar_core::bitcoin::wallet::{refuse_frozen_inputs, reject_absurd_fee};
+use templar_core::{CoinChain, WalletManager};
+
+use crate::handlers::bitcoin::io_to_dto;
+use crate::handlers::PAYJOIN_DIR;
+use crate::state::AppState;
+use crate::types::{
+    ParseBitcoinUriParams, PayjoinFinishParams, PayjoinIdParams, PayjoinIoDto, PayjoinProposalDto,
+    PayjoinSessionDto, PayjoinStartParams, PayjoinUriDto, PaymentUriDto,
+};
+
+const CREATED: &str = "created";
+const WAITING: &str = "waiting";
+const PROPOSAL_READY: &str = "proposal_ready";
+const COMPLETED: &str = "completed";
+const FALLBACK: &str = "fallback";
+const FAILED: &str = "failed";
+const EXPIRED: &str = "expired";
+
+const EXPIRED_REASON: &str = "the receiver's payjoin endpoint expired before its proposal came";
+
+/// Version of the session file layout.
+const FILE_FORMAT: u32 = 1;
+
+/// A transaction of the session was broadcast: its coins are free again.
+fn is_settled(state: &str) -> bool {
+    matches!(state, COMPLETED | FALLBACK)
+}
+
+fn tagged(tag: &str, text: impl std::fmt::Display) -> String {
+    format!("{tag}: {text}")
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Sends one round's request. Real HTTP outside tests; a test may put an
+/// in-process receiver in its place (`AppState::payjoin_transport`).
+pub(crate) type Transport =
+    Arc<dyn Fn(&pj::HttpRequest) -> Result<pj::HttpAnswer, String> + Send + Sync>;
+
+/// Broadcasts a session's transaction. The wallet's Electrum backend outside
+/// tests; a test may record the transaction instead
+/// (`AppState::payjoin_broadcast`).
+#[cfg(test)]
+pub(crate) type Broadcaster = Arc<dyn Fn(&Transaction) -> Result<(), String> + Send + Sync>;
+
+fn send_tx(_state: &AppState, btc: &WalletManager, tx: Transaction) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(hook) = &_state.payjoin_broadcast {
+        return hook(&tx);
+    }
+    btc.broadcast(tx).map(|_| ()).map_err(|e| e.to_string())
+}
+
+fn transport(_state: &AppState) -> Transport {
+    #[cfg(test)]
+    if let Some(t) = &_state.payjoin_transport {
+        return t.clone();
+    }
+    Arc::new(http_transport)
+}
+
+/// POST through the engine's HTTP client: no redirects, the round's
+/// timeout, a bounded answer, error texts without the URL.
+fn http_transport(request: &pj::HttpRequest) -> Result<pj::HttpAnswer, String> {
+    let client = templar_core::http::client(request.timeout)?;
+    let builder = client
+        .post(&request.url)
+        .header(reqwest::header::CONTENT_TYPE, request.content_type)
+        .body(request.body.clone());
+    let answer = templar_core::http::send_bytes(builder, request.max_answer_bytes)?;
+    Ok(pj::HttpAnswer {
+        status: answer.status.as_u16(),
+        body: answer.body,
+    })
+}
+
+// ── Session files ────────────────────────────────────────────────────────────
+
+/// One session on disk.
+#[derive(Serialize, Deserialize, Clone)]
+struct SessionFile {
+    format: u32,
+    wallet_id: String,
+    /// Bumped by every write: a round whose session changed while it ran
+    /// drops its answer.
+    revision: u64,
+    session: PayjoinSessionDto,
+    /// The signed Original (base64): the fallback, and the terms a
+    /// proposal is judged against.
+    original_psbt: String,
+    output_substitution: bool,
+    offered_contribution_sats: u64,
+    /// Which OHTTP relay the next v2 round uses; moves on after a failure.
+    relay_cursor: u32,
+    protocol: pj::Protocol,
+    /// A proposal that passed the crate's checklist and still waits for the
+    /// wallet's own checks (the wallet was closed when it arrived).
+    #[serde(default)]
+    received_proposal: Option<String>,
+}
+
+/// `<bitcoin data root>/payjoin/<wallet_id>`: per wallet, per network.
+fn wallet_dir(state: &AppState, wallet_id: &str) -> Result<PathBuf, String> {
+    if wallet_id.is_empty()
+        || !wallet_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(tagged(ERR_PAYJOIN_NOT_FOUND, "invalid wallet id"));
+    }
+    Ok(state
+        .bitcoin_backend()
+        .data_root(&state.data_dir)
+        .join(PAYJOIN_DIR)
+        .join(wallet_id))
+}
+
+fn session_path(state: &AppState, wallet_id: &str, id: &str) -> Result<PathBuf, String> {
+    if !pj::is_session_id(id) {
+        return Err(tagged(ERR_PAYJOIN_NOT_FOUND, "no session has that id"));
+    }
+    Ok(wallet_dir(state, wallet_id)?.join(format!("{id}.json")))
+}
+
+fn load(path: &Path) -> Result<SessionFile, String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(tagged(ERR_PAYJOIN_NOT_FOUND, "no session has that id"))
+        }
+        Err(e) => return Err(format!("Cannot read the payjoin session: {e}")),
+    };
+    serde_json::from_str(&raw)
+        .map_err(|e| format!("The payjoin session file is corrupt ({e}); it was left untouched."))
+}
+
+fn save(path: &Path, file: &mut SessionFile) -> Result<(), String> {
+    file.revision += 1;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {PAYJOIN_DIR}: {e}"))?;
+    }
+    let json = serde_json::to_string_pretty(file)
+        .map_err(|e| format!("Cannot serialize the payjoin session: {e}"))?;
+    templar_core::registry::atomic_write(path, &json).map_err(|e| e.to_string())
+}
+
+/// Every readable session of the open wallet.
+fn all_sessions(state: &AppState, wallet_id: &str) -> Result<Vec<SessionFile>, String> {
+    let dir = wallet_dir(state, wallet_id)?;
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("Cannot read the payjoin sessions: {e}")),
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        match load(&path) {
+            Ok(f) if f.wallet_id == wallet_id => out.push(f),
+            Ok(_) => {}
+            Err(e) => eprintln!("[payjoin] skipped a session file: {e}"),
+        }
+    }
+    Ok(out)
+}
+
+// ── parse_bitcoin_uri ────────────────────────────────────────────────────────
+
+pub fn parse_uri(state: &AppState, p: &ParseBitcoinUriParams) -> Result<PaymentUriDto, String> {
+    let uri = pj::parse_payment_uri(&p.uri, state.bitcoin_backend().network)?;
+    Ok(PaymentUriDto {
+        address: uri.address,
+        amount_sats: uri.amount_sats.map(|a| a as i64),
+        label: uri.label,
+        message: uri.message,
+        payjoin: uri.payjoin.map(|e| PayjoinUriDto {
+            version: e.version,
+            endpoint: e.endpoint,
+            expires_at: e.expires_at.map(|t| t as i64),
+            output_substitution: e.output_substitution,
+        }),
+    })
+}
+
+// ── payjoin_start ────────────────────────────────────────────────────────────
+
+/// The amount to pay: the URI's, or the caller's when the URI has none.
+fn resolve_amount(uri: Option<u64>, given: Option<i64>) -> Result<u64, String> {
+    let given = match given {
+        None => None,
+        Some(v) if v > 0 => Some(v as u64),
+        Some(_) => return Err(tagged(ERR_PAYJOIN_AMOUNT, "the amount must be positive")),
+    };
+    match (uri, given) {
+        (Some(u), Some(g)) if u != g => Err(tagged(
+            ERR_PAYJOIN_AMOUNT,
+            format!("the URI asks for {u} sats, not {g}"),
+        )),
+        (Some(u), _) => Ok(u),
+        (None, Some(g)) => Ok(g),
+        (None, None) => Err(tagged(
+            ERR_PAYJOIN_AMOUNT,
+            "the URI names no amount: pass amount_sats",
+        )),
+    }
+}
+
+/// Sum of what `psbt`'s inputs spend, from their own data.
+fn input_total(psbt: &PartiallySignedTransaction) -> Result<u64, String> {
+    check_input_utxos(psbt).map_err(|e| tagged(ERR_PAYJOIN_INVALID_PSBT, e))?;
+    let mut total = 0u64;
+    for (txin, input) in psbt.unsigned_tx.input.iter().zip(&psbt.inputs) {
+        let vout = txin.previous_output.vout as usize;
+        let value = match (&input.non_witness_utxo, &input.witness_utxo) {
+            (Some(tx), _) => tx.output.get(vout).map(|o| o.value),
+            (None, Some(out)) => Some(out.value),
+            (None, None) => None,
+        }
+        .ok_or_else(|| {
+            tagged(
+                ERR_PAYJOIN_INVALID_PSBT,
+                format!("input {} does not say what it spends", txin.previous_output),
+            )
+        })?;
+        total = total
+            .checked_add(value)
+            .ok_or_else(|| tagged(ERR_PAYJOIN_INVALID_PSBT, "the inputs overflow"))?;
+    }
+    Ok(total)
+}
+
+/// The Original must be this payment, fully signed, spending only this
+/// wallet's unspent, unfrozen coins, at a sane fee. Returns its fee.
+fn verify_original(
+    btc: &WalletManager,
+    psbt: &PartiallySignedTransaction,
+    payee: &bdk::bitcoin::Script,
+    amount: u64,
+    frozen: &BTreeSet<String>,
+) -> Result<u64, String> {
+    let invalid = |why: String| Err(tagged(ERR_PAYJOIN_INVALID_PSBT, why));
+    refuse_frozen_inputs(psbt, frozen).map_err(|e| e.to_string())?;
+    if psbt.inputs.len() != psbt.unsigned_tx.input.len() || psbt.unsigned_tx.input.is_empty() {
+        return invalid("the Original has no inputs or is malformed".into());
+    }
+    for (txin, input) in psbt.unsigned_tx.input.iter().zip(&psbt.inputs) {
+        let op = txin.previous_output;
+        match btc.own_utxo(&op) {
+            Some(u) if !u.is_spent => {}
+            Some(_) => return invalid(format!("the Original spends {op}, which is already spent")),
+            None => {
+                return invalid(format!(
+                    "the Original spends {op}, which is not a coin of this wallet"
+                ))
+            }
+        }
+        if input.final_script_witness.is_none() && input.final_script_sig.is_none() {
+            return invalid("the Original is not fully signed".into());
+        }
+    }
+    let to_payee: Vec<u64> = psbt
+        .unsigned_tx
+        .output
+        .iter()
+        .filter(|o| o.script_pubkey.as_script() == payee)
+        .map(|o| o.value)
+        .collect();
+    if to_payee != [amount] {
+        return invalid(format!(
+            "the Original must pay the URI's address exactly once, {amount} sats"
+        ));
+    }
+    let out: u64 = psbt.unsigned_tx.output.iter().map(|o| o.value).sum();
+    let fee = input_total(psbt)?.checked_sub(out).ok_or_else(|| {
+        tagged(
+            ERR_PAYJOIN_INVALID_PSBT,
+            "the Original pays out more than it spends",
+        )
+    })?;
+    reject_absurd_fee(psbt, Some(fee)).map_err(|e| e.to_string())?;
+    Ok(fee)
+}
+
+pub fn start(state: &AppState, p: &PayjoinStartParams) -> Result<PayjoinSessionDto, String> {
+    let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
+    let wallet_id = state
+        .active_wallet_id
+        .clone()
+        .ok_or("Bitcoin wallet not open")?;
+    let network = btc.network();
+    let uri = pj::parse_payment_uri(&p.uri, network)?;
+    let Some(endpoint) = uri.payjoin.clone() else {
+        return Err(tagged(
+            ERR_PAYJOIN_INVALID_URI,
+            "the URI has no payjoin endpoint: pay it with send_transaction",
+        ));
+    };
+    let amount = resolve_amount(uri.amount_sats, p.amount_sats)?;
+    let now = now_secs();
+    if endpoint.expires_at.is_some_and(|t| now >= t) {
+        return Err(tagged(
+            ERR_PAYJOIN_INVALID_URI,
+            "the receiver's payjoin endpoint has expired: ask for a new URI",
+        ));
+    }
+    if !p.fee_rate.is_finite() || p.fee_rate <= 0.0 {
+        return Err("The fee rate must be a positive number".into());
+    }
+    let payee = pj::payee_script(&uri.address, network)?;
+    if btc.is_mine(&payee) {
+        return Err(tagged(
+            ERR_PAYJOIN_INVALID_URI,
+            "the address belongs to this wallet",
+        ));
+    }
+    let frozen = state.frozen_on(CoinChain::Bitcoin);
+
+    let original = match &p.signed_psbt {
+        None => {
+            let mut psbt = btc
+                .create_tx_multi(
+                    &[(uri.address.clone(), amount, false)],
+                    p.fee_rate,
+                    None,
+                    p.utxos.clone(),
+                    &frozen,
+                )
+                .map_err(|e| e.to_string())?;
+            let finalized = btc.sign(&mut psbt).map_err(|e| e.to_string())?;
+            if !finalized {
+                return Err(tagged(
+                    ERR_PAYJOIN_NEEDS_SIGNED_PSBT,
+                    "this wallet cannot sign alone: build the Original with build_unsigned_psbt, \
+                     sign it, and pass it as signed_psbt",
+                ));
+            }
+            psbt
+        }
+        Some(b64) => {
+            let mut psbt = WalletManager::psbt_from_base64(b64)
+                .map_err(|e| tagged(ERR_PAYJOIN_INVALID_PSBT, e))?;
+            btc.finalize_external(&mut psbt)
+                .map_err(|e| tagged(ERR_PAYJOIN_INVALID_PSBT, e))?;
+            psbt
+        }
+    };
+    let original_fee = verify_original(btc, &original, &payee, amount, &frozen)?;
+    let change_index = original
+        .unsigned_tx
+        .output
+        .iter()
+        .position(|o| o.script_pubkey != payee && btc.is_mine(&o.script_pubkey));
+    let started = pj::start_sender(&p.uri, network, &original, amount, change_index, p.fee_rate)?;
+
+    let id = pj::new_session_id();
+    let session = PayjoinSessionDto {
+        id: id.clone(),
+        version: started.protocol.version(),
+        state: CREATED.into(),
+        address: uri.address,
+        amount_sats: amount as i64,
+        fee_rate: f64::from(p.fee_rate),
+        created_at: now as i64,
+        expires_at: endpoint.expires_at.map(|t| t as i64),
+        endpoint: endpoint.endpoint,
+        original_txid: original.unsigned_tx.txid().to_string(),
+        original_fee_sats: original_fee as i64,
+        proposal_psbt: None,
+        proposal: None,
+        txid: None,
+        last_error: None,
+        reason: None,
+        original_exposed: false,
+    };
+    let mut file = SessionFile {
+        format: FILE_FORMAT,
+        wallet_id: wallet_id.clone(),
+        revision: 0,
+        session,
+        original_psbt: WalletManager::psbt_to_base64(&original),
+        output_substitution: started.output_substitution,
+        offered_contribution_sats: started.offered_contribution_sats,
+        relay_cursor: pj::random_cursor(),
+        protocol: started.protocol,
+        received_proposal: None,
+    };
+    save(&session_path(state, &wallet_id, &id)?, &mut file)?;
+    eprintln!(
+        "[payjoin] session {id} created (v{}, {})",
+        file.session.version, file.session.endpoint
+    );
+    Ok(file.session)
+}
+
+// ── payjoin_step ─────────────────────────────────────────────────────────────
+
+/// A round built under the lock, to be sent outside it.
+pub(crate) struct Round {
+    id: String,
+    path: PathBuf,
+    revision: u64,
+    prepared: pj::Prepared,
+    transport: Transport,
+}
+
+pub(crate) enum Begin {
+    /// Nothing to send: the session as it now is.
+    Done(PayjoinSessionDto),
+    Round(Round),
+}
+
+/// Under the lock: the session's next request, or why there is none.
+pub(crate) fn begin_step(state: &mut AppState, p: &PayjoinIdParams) -> Result<Begin, String> {
+    let path = session_path(state, &p.wallet_id, &p.id)?;
+    if state.payjoin_inflight.contains(&p.id) {
+        return Err(tagged(
+            ERR_PAYJOIN_BUSY,
+            "a round of this session is still running",
+        ));
+    }
+    let mut file = load(&path)?;
+    if !matches!(file.session.state.as_str(), CREATED | WAITING) {
+        return Ok(Begin::Done(file.session));
+    }
+    if file.received_proposal.is_some() {
+        judge_received(state, &path, &mut file)?;
+        return Ok(Begin::Done(file.session));
+    }
+    let now = now_secs();
+    let expires_at = file.session.expires_at.map(|t| t.max(0) as u64);
+    if expires_at.is_some_and(|t| now >= t) {
+        // Past the receiver's expiry nothing is sent: it no longer listens.
+        close(&path, &mut file, EXPIRED, EXPIRED_REASON)?;
+        return Ok(Begin::Done(file.session));
+    }
+    let relay = match &file.protocol {
+        pj::Protocol::V1(_) => None,
+        pj::Protocol::V2(_) => {
+            let relays = state.endpoints().payjoin_ohttp_relays().value;
+            pj::pick_relay(&relays, &file.session.endpoint, file.relay_cursor)
+        }
+    };
+    match pj::prepare(&file.protocol, relay.as_deref(), now, expires_at) {
+        Ok(prepared) => {
+            if !file.session.original_exposed {
+                // Written before the request leaves: even a round that fails
+                // may have reached the receiver, who can then broadcast the
+                // Original whenever it likes.
+                file.session.original_exposed = true;
+                save(&path, &mut file)?;
+            }
+            state.payjoin_inflight.insert(p.id.clone());
+            Ok(Begin::Round(Round {
+                id: p.id.clone(),
+                path,
+                revision: file.revision,
+                prepared,
+                transport: transport(state),
+            }))
+        }
+        Err(PrepareError::Expired) => {
+            close(&path, &mut file, EXPIRED, EXPIRED_REASON)?;
+            Ok(Begin::Done(file.session))
+        }
+        Err(PrepareError::Closed) => {
+            close(&path, &mut file, FAILED, "the receiver closed the session")?;
+            Ok(Begin::Done(file.session))
+        }
+        Err(PrepareError::Invalid(why)) if why.starts_with(ERR_PAYJOIN_NO_RELAY) => Err(why),
+        Err(PrepareError::Invalid(why)) => {
+            close(&path, &mut file, FAILED, &why)?;
+            Ok(Begin::Done(file.session))
+        }
+    }
+}
+
+fn close(path: &Path, file: &mut SessionFile, state: &str, reason: &str) -> Result<(), String> {
+    file.session.state = state.into();
+    file.session.reason = Some(reason.into());
+    file.session.last_error = None;
+    save(path, file)?;
+    eprintln!("[payjoin] session {} {state}", file.session.id);
+    Ok(())
+}
+
+/// Under the lock again: reads the round's answer into the session.
+pub(crate) fn finish_round(
+    state: &mut AppState,
+    round: Round,
+    answer: Result<pj::HttpAnswer, String>,
+) -> Result<PayjoinSessionDto, String> {
+    state.payjoin_inflight.remove(&round.id);
+    let mut file = load(&round.path)?;
+    if file.revision != round.revision {
+        // Fallen back, forgotten or otherwise changed while the round ran:
+        // its answer no longer applies.
+        return Ok(file.session);
+    }
+    match pj::process(&mut file.protocol, round.prepared, answer) {
+        StepOutcome::Posted | StepOutcome::NothingYet => {
+            file.session.state = WAITING.into();
+            file.session.last_error = None;
+        }
+        StepOutcome::Transient(why) => {
+            file.session.last_error = Some(why);
+            file.relay_cursor = file.relay_cursor.wrapping_add(1);
+        }
+        StepOutcome::Fatal(why) => {
+            return close(&round.path, &mut file, FAILED, &why).map(|_| file.session);
+        }
+        StepOutcome::Proposal(psbt) => {
+            file.received_proposal = Some(psbt.to_string());
+            file.session.last_error = None;
+        }
+    }
+    save(&round.path, &mut file)?;
+    if file.received_proposal.is_some() {
+        judge_received(state, &round.path, &mut file)?;
+    }
+    Ok(file.session)
+}
+
+/// The wallet's own checks on a received proposal (needs the session's
+/// wallet open): `proposal_ready`, or `failed` with the reason.
+fn judge_received(state: &AppState, path: &Path, file: &mut SessionFile) -> Result<(), String> {
+    let open = state.active_wallet_id.as_deref() == Some(file.wallet_id.as_str());
+    let Some(btc) = state.bitcoin.as_ref().filter(|_| open) else {
+        file.session.last_error = Some(
+            "the wallet was closed before the proposal could be checked: call payjoin_step \
+             with the wallet open"
+                .into(),
+        );
+        return save(path, file);
+    };
+    let raw = file.received_proposal.take().unwrap_or_default();
+    match judge(state, btc, file, &raw) {
+        Ok((psbt, proposal)) => {
+            file.session.state = PROPOSAL_READY.into();
+            file.session.proposal_psbt = Some(psbt);
+            file.session.proposal = Some(proposal);
+            file.session.last_error = None;
+            save(path, file)?;
+            eprintln!("[payjoin] session {} {PROPOSAL_READY}", file.session.id);
+            Ok(())
+        }
+        Err(why) => close(path, file, FAILED, &why),
+    }
+}
+
+fn judge(
+    state: &AppState,
+    btc: &WalletManager,
+    file: &SessionFile,
+    raw: &str,
+) -> Result<(String, PayjoinProposalDto), String> {
+    let mut proposal = WalletManager::psbt_from_base64(raw).map_err(|e| e.to_string())?;
+    let original =
+        WalletManager::psbt_from_base64(&file.original_psbt).map_err(|e| e.to_string())?;
+    let payee = pj::payee_script(&file.session.address, btc.network())?;
+    let terms = OriginalTerms {
+        original: &original,
+        payee: &payee,
+        amount_sats: file.session.amount_sats.max(0) as u64,
+        output_substitution: file.output_substitution,
+        offered_contribution_sats: file.offered_contribution_sats,
+    };
+    let frozen = state.frozen_on(CoinChain::Bitcoin);
+    let facts = pj::check_proposal(
+        &terms,
+        &proposal,
+        &frozen,
+        |op| btc.own_utxo(op).is_some(),
+        |s| btc.is_mine(s),
+    )?;
+    btc.restore_own_psbt_data(&mut proposal)
+        .map_err(|e| e.to_string())?;
+
+    let own: BTreeSet<OutPoint> = original
+        .unsigned_tx
+        .input
+        .iter()
+        .map(|i| i.previous_output)
+        .collect();
+    let (inputs, outputs) =
+        btc.preview_psbt_io(&proposal, std::slice::from_ref(&file.session.address));
+    let inputs = inputs
+        .into_iter()
+        .zip(&proposal.unsigned_tx.input)
+        .map(|(io, txin)| PayjoinIoDto {
+            io: io_to_dto(io),
+            is_mine: own.contains(&txin.previous_output),
+        })
+        .collect();
+    let outputs = outputs
+        .into_iter()
+        .zip(&proposal.unsigned_tx.output)
+        .map(|(io, out)| PayjoinIoDto {
+            io: io_to_dto(io),
+            is_mine: btc.is_mine(&out.script_pubkey),
+        })
+        .collect();
+    Ok((
+        WalletManager::psbt_to_base64(&proposal),
+        PayjoinProposalDto {
+            inputs,
+            outputs,
+            receiver_inputs: facts.receiver_inputs as i64,
+            fee_sats: facts.fee_sats as i64,
+            fee_delta_sats: facts.fee_sats as i64 - facts.original_fee_sats as i64,
+            amount_sats: facts.net_outflow_sats as i64,
+        },
+    ))
+}
+
+/// `payjoin_step` with the round inside the lock (dispatch; the host path
+/// is [`step_unlocked`]).
+pub fn step_locked(state: &mut AppState, p: &PayjoinIdParams) -> Result<PayjoinSessionDto, String> {
+    match begin_step(state, p)? {
+        Begin::Done(session) => Ok(session),
+        Begin::Round(round) => {
+            let answer = (round.transport)(&round.prepared.request);
+            finish_round(state, round, answer)
+        }
+    }
+}
+
+/// Clears a session's in-flight mark when a round ends without
+/// [`finish_round`] (a panic while sending).
+struct InflightGuard<'a> {
+    lock: &'a Mutex<AppState>,
+    id: Option<String>,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            let mut state = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+            state.payjoin_inflight.remove(&id);
+        }
+    }
+}
+
+/// `payjoin_step` as [`crate::TemplarLib::call`] runs it: the request is
+/// built under the lock, sent without it, and its answer read under the
+/// lock again, so a 30-second directory poll does not stop every other
+/// call. Returns the `{"ok"}` / `{"err"}` envelope.
+pub fn step_unlocked(lock: &Mutex<AppState>, params: &Value) -> Value {
+    let relock = || lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let begun = {
+        let mut state = relock();
+        begin_from_params(&mut state, params)
+    };
+    let round = match begun {
+        Ok(Begin::Done(session)) => return envelope(Ok(session)),
+        Ok(Begin::Round(round)) => round,
+        Err(e) => return envelope(Err(e)),
+    };
+    let mut guard = InflightGuard {
+        lock,
+        id: Some(round.id.clone()),
+    };
+    let answer = (round.transport)(&round.prepared.request);
+    guard.id = None;
+    let mut state = relock();
+    let result = finish_round(&mut state, round, answer);
+    drop(state);
+    envelope(result)
+}
+
+fn begin_from_params(state: &mut AppState, params: &Value) -> Result<Begin, String> {
+    // The same gate `dispatch` puts in front of every method but `version`.
+    if let Some(err) = &state.startup_error {
+        return Err(err.clone());
+    }
+    let p: PayjoinIdParams = serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
+    crate::dispatch::ensure_wallet_open(state, &p.wallet_id)?;
+    begin_step(state, &p)
+}
+
+fn envelope(result: Result<PayjoinSessionDto, String>) -> Value {
+    match result {
+        Ok(session) => serde_json::json!({ "ok": session }),
+        Err(e) => serde_json::json!({ "err": e }),
+    }
+}
+
+// ── payjoin_finish / payjoin_fallback ────────────────────────────────────────
+
+/// A node that already has the transaction answers with an error; for a
+/// retried broadcast that is success.
+fn already_broadcast(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    [
+        "already in block chain",
+        "already in utxo set",
+        "already-in-mempool",
+        "already in mempool",
+        "already known",
+        "already-known",
+        "txn-same-nonwitness-data-in-mempool",
+    ]
+    .iter()
+    .any(|s| e.contains(s))
+}
+
+/// The wallet's history has `txid`: the transaction reached the network,
+/// whoever sent it (as far as the last sync knows).
+fn wallet_knows(btc: &WalletManager, txid: &str) -> bool {
+    btc.list_transactions()
+        .map(|txs| txs.iter().any(|t| t.txid.to_string() == txid))
+        .unwrap_or(false)
+}
+
+/// Broadcasts `tx`; on failure records the error in the session.
+fn broadcast(
+    state: &AppState,
+    btc: &WalletManager,
+    path: &Path,
+    file: &mut SessionFile,
+    tx: Transaction,
+) -> Result<String, String> {
+    let txid = tx.txid().to_string();
+    match send_tx(state, btc, tx) {
+        Ok(()) => Ok(txid),
+        Err(e) if already_broadcast(&e) => Ok(txid),
+        Err(e) => {
+            file.session.last_error = Some(e.clone());
+            save(path, file)?;
+            Err(e)
+        }
+    }
+}
+
+pub fn finish(state: &AppState, p: &PayjoinFinishParams) -> Result<Value, String> {
+    let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
+    let path = session_path(state, &p.wallet_id, &p.id)?;
+    if state.payjoin_inflight.contains(&p.id) {
+        return Err(tagged(
+            ERR_PAYJOIN_BUSY,
+            "a round of this session is still running",
+        ));
+    }
+    let mut file = load(&path)?;
+    match file.session.state.as_str() {
+        PROPOSAL_READY => {}
+        COMPLETED => return Ok(serde_json::json!({ "txid": file.session.txid })),
+        other => {
+            return Err(tagged(
+                ERR_PAYJOIN_STATE,
+                format!("the session is {other}; finishing needs a proposal_ready session"),
+            ))
+        }
+    }
+    if wallet_knows(btc, &file.session.original_txid) {
+        // The receiver broadcast the Original while the proposal waited for
+        // signatures: the payjoin would be a double spend.
+        return Err(tagged(
+            ERR_PAYJOIN_STATE,
+            "the Original is already on the network; record it with payjoin_fallback",
+        ));
+    }
+    let proposal_b64 = file.session.proposal_psbt.clone().unwrap_or_default();
+    let proposal = WalletManager::psbt_from_base64(&proposal_b64).map_err(|e| e.to_string())?;
+    let frozen = state.frozen_on(CoinChain::Bitcoin);
+    let tx = match &p.signed_psbt {
+        None => {
+            let mut psbt = proposal;
+            refuse_frozen_inputs(&psbt, &frozen).map_err(|e| e.to_string())?;
+            check_input_utxos(&psbt).map_err(|e| e.to_string())?;
+            let finalized = btc.sign(&mut psbt).map_err(|e| e.to_string())?;
+            if !finalized {
+                return Err(tagged(
+                    ERR_PAYJOIN_NEEDS_SIGNED_PSBT,
+                    "this wallet cannot sign alone: sign proposal_psbt and pass it as signed_psbt",
+                ));
+            }
+            psbt.extract_tx()
+        }
+        Some(b64) => {
+            let mut signed = WalletManager::psbt_from_base64(b64)
+                .map_err(|e| tagged(ERR_PAYJOIN_INVALID_PSBT, e))?;
+            if signed.unsigned_tx != proposal.unsigned_tx {
+                return Err(tagged(
+                    ERR_PAYJOIN_INVALID_PSBT,
+                    "the signed PSBT is not the validated proposal",
+                ));
+            }
+            refuse_frozen_inputs(&signed, &frozen).map_err(|e| e.to_string())?;
+            btc.finalize_external(&mut signed)
+                .map_err(|e| tagged(ERR_PAYJOIN_INVALID_PSBT, e))?
+        }
+    };
+    let txid = broadcast(state, btc, &path, &mut file, tx)?;
+    file.session.state = COMPLETED.into();
+    file.session.txid = Some(txid.clone());
+    file.session.last_error = None;
+    save(&path, &mut file)?;
+    eprintln!("[payjoin] session {} {COMPLETED}: {txid}", file.session.id);
+    Ok(serde_json::json!({ "txid": txid }))
+}
+
+pub fn fallback(state: &AppState, p: &PayjoinIdParams) -> Result<Value, String> {
+    let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
+    let path = session_path(state, &p.wallet_id, &p.id)?;
+    let mut file = load(&path)?;
+    match file.session.state.as_str() {
+        COMPLETED => {
+            return Err(tagged(
+                ERR_PAYJOIN_STATE,
+                "the payjoin was broadcast; the Original spends the same coins",
+            ))
+        }
+        FALLBACK => return Ok(serde_json::json!({ "txid": file.session.txid })),
+        _ => {}
+    }
+    let original =
+        WalletManager::psbt_from_base64(&file.original_psbt).map_err(|e| e.to_string())?;
+    let txid = if wallet_knows(btc, &file.session.original_txid) {
+        // Already on the network (the receiver broadcast it): only the
+        // session has to learn it.
+        file.session.original_txid.clone()
+    } else {
+        // Signed before a coin may have been frozen: a frozen coin still
+        // does not move.
+        refuse_frozen_inputs(&original, &state.frozen_on(CoinChain::Bitcoin))
+            .map_err(|e| e.to_string())?;
+        broadcast(state, btc, &path, &mut file, original.extract_tx())?
+    };
+    file.session.state = FALLBACK.into();
+    file.session.txid = Some(txid.clone());
+    file.session.last_error = None;
+    save(&path, &mut file)?;
+    eprintln!("[payjoin] session {} {FALLBACK}: {txid}", file.session.id);
+    Ok(serde_json::json!({ "txid": txid }))
+}
+
+// ── payjoin_list / payjoin_forget ────────────────────────────────────────────
+
+pub fn list(state: &AppState, wallet_id: &str) -> Result<Vec<PayjoinSessionDto>, String> {
+    let mut sessions: Vec<PayjoinSessionDto> = all_sessions(state, wallet_id)?
+        .into_iter()
+        .map(|f| f.session)
+        .collect();
+    sessions.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
+    Ok(sessions)
+}
+
+/// Deletes a session's record, which releases its coins. Refused once the
+/// Original has left the device and neither transaction was broadcast: the
+/// receiver can still broadcast the Original, so its coins must stay held
+/// and the session must end by `payjoin_finish` or `payjoin_fallback`.
+pub fn forget(state: &AppState, p: &PayjoinIdParams) -> Result<(), String> {
+    let path = session_path(state, &p.wallet_id, &p.id)?;
+    let file = load(&path)?;
+    if file.session.original_exposed && !is_settled(&file.session.state) {
+        return Err(tagged(
+            ERR_PAYJOIN_ORIGINAL_EXPOSED,
+            format!(
+                "the session is {} and its Original was sent to the receiver, who can \
+                 broadcast it at any time; end it with payjoin_finish or payjoin_fallback",
+                file.session.state
+            ),
+        ));
+    }
+    std::fs::remove_file(&path).map_err(|e| format!("Cannot remove the payjoin session: {e}"))?;
+    eprintln!("[payjoin] session {} forgotten", file.session.id);
+    Ok(())
+}
+
+/// Txids of the open wallet's completed payjoins, for the history's
+/// `payjoin` flag. Best effort: an unreadable session is left out.
+pub fn completed_txids(state: &AppState) -> BTreeSet<String> {
+    let Some(wallet_id) = state.active_wallet_id.as_deref() else {
+        return BTreeSet::new();
+    };
+    all_sessions(state, wallet_id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|f| f.session.state == COMPLETED)
+        .filter_map(|f| f.session.txid)
+        .collect()
+}

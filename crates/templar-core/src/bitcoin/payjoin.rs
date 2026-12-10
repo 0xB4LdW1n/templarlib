@@ -61,6 +61,11 @@ pub const ERR_PAYJOIN_STATE: &str = "PAYJOIN_STATE";
 pub const ERR_PAYJOIN_BUSY: &str = "PAYJOIN_BUSY";
 /// No OHTTP relay is usable for this receiver's directory.
 pub const ERR_PAYJOIN_NO_RELAY: &str = "PAYJOIN_NO_RELAY";
+/// The coin is held by an open payjoin session: its Original spends it.
+pub const ERR_PAYJOIN_RESERVED: &str = "PAYJOIN_RESERVED";
+/// The Original has left this device, so the receiver can broadcast it at
+/// any time: the session ends only by broadcasting a transaction.
+pub const ERR_PAYJOIN_ORIGINAL_EXPOSED: &str = "PAYJOIN_ORIGINAL_EXPOSED";
 
 /// Whole-request bound of a BIP 78 POST: the receiver signs before it
 /// answers.

@@ -16,7 +16,7 @@ unless you ask otherwise.
 ## Scope
 
 Both crates in this repository, `templar-core` and `templarlib`, with
-default features and with `hardware` or `protocol` turned off.
+default features and with `hardware`, `protocol` or `payjoin` turned off.
 
 The library runs on Bitcoin testnet and Liquid testnet, plus a local Liquid
 regtest for development, and refuses mainnet by design. No report can put
@@ -50,6 +50,12 @@ Particularly interesting:
 - a Templar Protocol check PSET ([docs/CONNECTOR.md §9](docs/CONNECTOR.md#9-proof-of-key--the-check-pset))
   that the wallet accepts as a proof but that can move funds, or that is
   valid for another site or challenge;
+- a payjoin receiver that gets the wallet to sign a proposal spending more
+  than the Original plus the fee contribution it offered, adding or
+  changing one of the wallet's inputs, spending a frozen coin, or paying
+  the payee less without output substitution; or a session that ends
+  with neither the payjoin nor the Original broadcastable
+  ([Payjoin](#payjoin));
 - a mainnet key, coin or proposal that gets signed;
 - a server the wallet reads (a test server, the order book or HTLC
   coordinator, SideSwap, an Electrum or Esplora server) that makes it pay,
@@ -60,6 +66,51 @@ Particularly interesting:
   chain (Bitcoin regtest), checked against the lab's published Bitcoin
   server, not read from the Liquid chain itself
   ([Peg](docs/ARCHITECTURE.md#peg)).
+
+## Payjoin
+
+Payjoin send (feature `payjoin`, BIP 78 v1 and BIP 77 v2) talks to
+parties the user does not control. What each one learns:
+
+- **The receiver** gets the Original: a fully signed transaction paying
+  it, which shows the wallet's inputs and change. It can broadcast it at
+  any time; that is what BIP 78 asks of it when a payjoin does not happen.
+  It is the payment the user agreed to, so the sender loses nothing, but
+  once the Original has left the device the session is not over until
+  one of the two transactions is broadcast: `payjoin_forget` is refused
+  (`PAYJOIN_ORIGINAL_EXPOSED`) until the session is `completed` or
+  `fallback`.
+- **A v1 receiver's endpoint** (`pj=`, HTTPS or `.onion` only) sees the
+  sender's IP address and the Original in the clear inside TLS.
+- **A v2 OHTTP relay** sees the sender's IP address and which directory
+  it talks to, never the content: requests are OHTTP-encapsulated to the
+  directory's key and padded to one size.
+- **A v2 directory** sees the mailbox ids and when they are written and
+  read, never the sender's IP (the relay hides it) nor the content (the
+  Original is encrypted to the receiver's key, the proposal to the
+  sender's one-time reply key).
+
+The engine never logs a `pj` URL (its path and fragment carry the
+receiver's mailbox and keys), a PSBT or a session file; it logs a session
+id, its state, the endpoint's scheme and host, and txids. A session file
+holds the signed Original and, for v2, the HPKE key that decrypts the
+receiver's reply; no wallet key. It is written owner-only, like every
+store, and is not sealed by the vault.
+
+**The fallback guarantee.** `payjoin_start` signs and stores the
+Original before anything is sent, and keeps it until the session settles.
+Every failure path (an unreachable receiver, a refusal, a proposal that
+fails a check, expiry) leaves `payjoin_fallback` able to broadcast it, and
+a retry of a broadcast that already reached a node counts as success.
+`payjoin_finish` and `payjoin_fallback` exclude each other: after one has
+broadcast, the other is refused.
+
+**Checks on a proposal.** The payjoin crate's BIP 78 checklist, plus the
+wallet's own: no input of the wallet's added by the receiver, the
+Original's inputs all present and unchanged, no frozen coin, what leaves
+the wallet at most the Original's outflow plus the offered contribution,
+the payee output not lowered without output substitution, and no absurd
+fee. Only then is the proposal shown, and signed on `payjoin_finish`.
 
 Out of scope: the hosts (the Templar Wallet app, its terminal client, the
 Templar Protocol server) live in their own repositories; report there. A

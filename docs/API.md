@@ -6,12 +6,14 @@ Every method `TemplarLib::call` accepts, read from
 `crates/templarlib/src/types.rs`. When this page and the code disagree, the
 code is right and this page has a bug.
 
-**103 methods** with the default features (`METHODS` in
+**110 methods** with the default features (`METHODS` in
 `crates/templarlib/src/lib.rs`, also `TemplarLib::methods()`):
 
 - 100 always present;
 - 3 only with the `protocol` feature, marked **[protocol]**: without it they
   are absent from `METHODS` and answer `Unknown method`;
+- 7 only with the `payjoin` feature, marked **[payjoin]**: the same,
+  absent and `Unknown method` without it;
 - 14 of the 100 marked **[hardware]** need the `hardware` feature: without it
   they stay in `METHODS` and answer `HW_UNSUPPORTED: Hardware wallets over
   USB are not available on this platform. Use a QR air-gap wallet to sign
@@ -91,6 +93,7 @@ the HTLC coordinator, public Electrum servers.
 | `HW_UNSUPPORTED: …` | A [hardware] method in a build without `hardware`. |
 | `LIQUID_HW_UNSUPPORTED: …` | A Liquid asset on a Bitcoin-only hardware or air-gap path. |
 | Hardware tags `HWI_MISSING`, `HWI_PERMISSION`, `DEVICE_NOT_READY`, `DEVICE_NOT_FOUND`, `SIGNING_FAILED` | Prefixes of device errors; the text after the tag explains. |
+| Payjoin tags `PAYJOIN_INVALID_URI`, `PAYJOIN_WRONG_NETWORK`, `PAYJOIN_AMOUNT`, `PAYJOIN_NEEDS_SIGNED_PSBT`, `PAYJOIN_INVALID_PSBT`, `PAYJOIN_NOT_FOUND`, `PAYJOIN_STATE`, `PAYJOIN_BUSY`, `PAYJOIN_NO_RELAY`, `PAYJOIN_ORIGINAL_EXPOSED` | Prefixes of payjoin refusals ([Payjoin send](#payjoin-send-bip-78--bip-77)). |
 | Order-book tags `BOOK_RATE_LIMITED`, `BOOK_CHAIN_UNREACHABLE`, `BOOK_DUPLICATE`, `BOOK_PUBLISH_DISABLED`, `BOOK_REJECTED`, `BOOK_UNAVAILABLE`, `BOOK_UNREACHABLE` | Prefixes of `swap_publish` refusals ([`swap_publish`](#swap_publish)). |
 
 Hosts should key on the tags, not on the text after them.
@@ -800,7 +803,10 @@ Returns: `[{txid, direction, chain, amount, ticker, timestamp: int,
 confirmations: u32, fee: string?, fee_sats: int?, fee_rate: f64?, vsize:
 int, is_replaceable: bool, can_rbf: bool, can_cpfp: bool, can_cancel: bool,
 fee_bump_unavailable_reason: string?, note?, counterparty?,
-fiat_estimate?, asset_id: string? (Liquid rows), metadata_source}]`.
+fiat_estimate?, asset_id: string? (Liquid rows), metadata_source,
+payjoin: bool}]`. `payjoin` is true on the Bitcoin row of a transaction
+that is the final one of a `completed` payjoin session of this wallet
+([`payjoin_finish`](#payjoin_finish)); false otherwise and on Liquid rows.
 Errors: the common ones.
 
 ### `get_balance_history`
@@ -945,6 +951,228 @@ Returns: `string`, the PSBT. Errors: `LIQUID_HW_UNSUPPORTED: …`; as
 | `psbt_base64` | string | yes |
 
 Returns: `string`, the txid. Errors: not finalizable; broadcast errors.
+
+## Payjoin send (BIP 78 / BIP 77)
+
+**[payjoin]**: the seven methods below, absent without the feature.
+Pay a payjoin URI: the receiver adds one of its own coins to the payment,
+so the transaction does not show which coins are whose. The engine is the
+sender only. Both protocol versions: v1 (BIP 78, a `pj=` HTTPS endpoint
+the receiver runs) and v2 (BIP 77, asynchronous through a directory and an
+OHTTP relay). The app offers v2; v1 stays in the engine.
+
+The flow: `parse_bitcoin_uri` → `payjoin_start` (builds and signs the
+**Original**, an ordinary payment of the URI, and stores the session) →
+`payjoin_step`, repeated, one network round each → `proposal_ready` →
+the user reviews `proposal` → `payjoin_finish` signs and broadcasts the
+payjoin. At any moment before `completed`, `payjoin_fallback` broadcasts
+the Original instead: the payment always goes through. The host decides
+how long to wait (the app: 60 s, then `payjoin_fallback`).
+
+Every wallet kind can pay this way. A wallet that cannot sign alone
+(multisig below threshold, air-gap, hardware) signs the Original before
+`payjoin_start` (`signed_psbt`) and the proposal before `payjoin_finish`
+(`signed_psbt`); a session may stay open for hours between the two.
+
+| Tag | When |
+|---|---|
+| `PAYJOIN_INVALID_URI` | Not an address or `bitcoin:` URI this engine reads; a `pj` endpoint that is not HTTPS (v1, except `.onion`) or malformed; no `pj` at all (`payjoin_start`); the receiver's v2 endpoint already expired; the address is this wallet's. |
+| `PAYJOIN_WRONG_NETWORK` | The address belongs to another network than the wallet's (mainnet is never accepted). |
+| `PAYJOIN_AMOUNT` | No amount in the URI and none given, a zero or negative amount, or `amount_sats` contradicting the URI's. |
+| `PAYJOIN_NEEDS_SIGNED_PSBT` | The wallet cannot sign alone: build the transaction, sign it elsewhere, pass it as `signed_psbt`. |
+| `PAYJOIN_INVALID_PSBT` | A `signed_psbt` that is not this payment, not fully signed, spends a coin that is not an unspent coin of this wallet, pays out more than it spends, or (`payjoin_finish`) is not the validated proposal. |
+| `PAYJOIN_NOT_FOUND` | No session of this wallet has that id (an id is 16 lower-case hex digits). |
+| `PAYJOIN_STATE` | The session's state does not allow the call (see the table below). |
+| `PAYJOIN_BUSY` | A round of this session is still running. |
+| `PAYJOIN_NO_RELAY` | v2: no OHTTP relay is configured outside the directory's own domain. |
+| `PAYJOIN_ORIGINAL_EXPOSED` | `payjoin_forget` after the Original was sent and before either transaction was broadcast. |
+
+**PayjoinSession** (`PayjoinSessionDto`): `id: string`, `version: 1 | 2`,
+`state` (below), `address: string` (the payee), `amount_sats: int`,
+`fee_rate: f64` (sat/vB asked for the Original), `created_at: int` (Unix s),
+`expires_at: int?` (v2: when the receiver stops listening; null for v1),
+`endpoint: string` (scheme and host of the v1 receiver or the v2
+directory; the path, which carries the receiver's secrets, is never
+shown), `original_txid: string`, `original_fee_sats: int`,
+`proposal_psbt: string?`, `proposal: PayjoinProposal?`, `txid: string?`
+(what was broadcast: the payjoin when `completed`, the Original when
+`fallback`), `last_error: string?` (why the last round or broadcast did
+not get through; the session is otherwise unchanged and the call can be
+repeated), `reason: string?` (why it `failed` or `expired`),
+`original_exposed: bool` (the Original has left this device; see
+`payjoin_forget`).
+
+**PayjoinProposal**: `inputs: [PayjoinIo]`, `outputs: [PayjoinIo]`,
+`receiver_inputs: int`, `fee_sats: int` (of the payjoin),
+`fee_delta_sats: int` (`fee_sats` minus the Original's fee),
+`amount_sats: int` (what leaves this wallet: its inputs minus the outputs
+that pay it back, i.e. the payment plus the fee share it pays).
+**PayjoinIo** is a **TxIo** with `is_mine: bool` (an input that is this
+wallet's coin, an output that pays this wallet).
+
+| State | Meaning | `step` | `finish` | `fallback` | `forget` |
+|---|---|---|---|---|---|
+| `created` | Original signed and stored; v2: not yet posted; v1: no answer yet | sends | `PAYJOIN_STATE` | broadcasts the Original | yes until a round was sent, then `PAYJOIN_ORIGINAL_EXPOSED` |
+| `waiting` | v2: Original posted, polling for the proposal | polls | `PAYJOIN_STATE` | broadcasts the Original | `PAYJOIN_ORIGINAL_EXPOSED` |
+| `proposal_ready` | a proposal passed every check | no-op | signs, broadcasts | broadcasts the Original | `PAYJOIN_ORIGINAL_EXPOSED` |
+| `completed` | the payjoin was broadcast | no-op | answers its `txid` | `PAYJOIN_STATE` | yes |
+| `fallback` | the Original was broadcast | no-op | `PAYJOIN_STATE` | answers its `txid` | yes |
+| `failed` | the receiver refused or sent a proposal that failed a check | no-op | `PAYJOIN_STATE` | broadcasts the Original | only if never sent |
+| `expired` | v2: the receiver's expiry passed before its proposal came | no-op | `PAYJOIN_STATE` | broadcasts the Original | only if never sent |
+
+Sessions are kept per wallet and network, one file each
+(`<data root>/payjoin/<wallet id>/<id>.json`; see
+[Storage](ARCHITECTURE.md#storage)), and are removed with the wallet by
+`delete_wallet`.
+
+### `parse_bitcoin_uri`
+
+**[payjoin]**. Read an address or a BIP 21 `bitcoin:` URI. Offline; no
+wallet needed, only the network: the address must belong to the engine's
+Bitcoin network (testnet, or regtest beside a lab's regtest).
+
+| Param | Type | Req. | Notes |
+|---|---|---|---|
+| `uri` | string | yes | a plain address, or `bitcoin:<address>?amount=…&label=…&message=…&pj=…&pjos=…` |
+
+Returns: `{address, amount_sats: int?, label: string?, message: string?,
+payjoin: {version: 1 | 2, endpoint, expires_at: int?,
+output_substitution: bool}?}`. `payjoin` is null for a plain address or a
+URI without `pj`; `output_substitution` is false when the URI says
+`pjos=0` (the receiver may then not change its own output). Errors:
+`PAYJOIN_INVALID_URI`, `PAYJOIN_WRONG_NETWORK`, `PAYJOIN_AMOUNT` (zero).
+
+### `payjoin_start`
+
+**[payjoin]**, *opens*. Build and sign the Original, check it, store the
+session (before answering) and return it in state `created`. Offline:
+nothing is sent until `payjoin_step`.
+
+| Param | Type | Req. | Notes |
+|---|---|---|---|
+| `wallet_id` | string | yes | |
+| `uri` | string | yes | must carry `pj` |
+| `fee_rate` | f32 | yes | sat/vB of the Original; the payjoin may not pay less |
+| `amount_sats` | int | no | required when the URI has no amount; refused when it differs from it |
+| `utxos` | [string]? | no | coin control for the Original, as `send_transaction` |
+| `signed_psbt` | string | no | an Original signed elsewhere; then `utxos` is ignored |
+
+Without `signed_psbt` the Original is built like `send_transaction`
+(frozen coins left out, RBF signalled) and signed with the keys on this
+device. With it, the PSBT must be fully signed (it is finalized here),
+pay the URI's address exactly the amount once, and spend only unspent,
+unfrozen coins of this wallet. The engine offers the receiver, from the
+change output, at most the Original's fee rate times one input's weight
+toward the extra fee (nothing when there is no change), and honours
+`pjos=0` in both versions.
+
+Returns: **PayjoinSession**. Errors: the tags above; insufficient funds,
+frozen coins, fee rate (as `send_transaction`).
+
+### `payjoin_step`
+
+**[payjoin]**, *opens*, *network*. One network round, then the session.
+`TemplarLib::call` sends it without holding the engine: other calls go
+on while it waits (see [Threading](ARCHITECTURE.md#threading)). A round
+waits at most 30 s for a v1 receiver or a v2 post, 45 s for a v2 poll
+(a directory holds an empty poll up to 30 s and then answers "nothing
+yet").
+
+| Param | Type | Req. |
+|---|---|---|
+| `wallet_id` | string | yes |
+| `id` | string | yes |
+
+- `created`, v1: posts the Original to the receiver; its answer is
+  checked and the session becomes `proposal_ready` or `failed`.
+- `created`, v2: posts the Original to the receiver's mailbox through an
+  OHTTP relay → `waiting`.
+- `waiting`: polls the directory for the proposal → `proposal_ready`,
+  `failed`, or still `waiting`.
+- Past `expires_at` (v2): `expired`, without any round.
+- `proposal_ready` and the final states: the session as it is, nothing
+  sent.
+
+A round that does not get through (unreachable, timeout, a 5xx or 429,
+a relay error) leaves the session as it was with `last_error` set; the
+next v2 round tries another relay. A refusal by the receiver, a malformed
+answer, or a proposal that fails a check makes it `failed` with `reason`.
+The checks are the payjoin crate's (BIP 78 sender checklist) and this
+wallet's own: the receiver must not add a coin of this wallet or a frozen
+one, drop or change the Original's inputs, take more than the offered fee
+contribution, lower the payee output without output substitution, or set
+an absurd fee.
+
+Returns: **PayjoinSession**. Errors: `PAYJOIN_NOT_FOUND`,
+`PAYJOIN_BUSY`, `PAYJOIN_NO_RELAY`.
+
+### `payjoin_finish`
+
+**[payjoin]**, *opens*, *network*. Sign the validated proposal and
+broadcast it; the session becomes `completed`.
+
+| Param | Type | Req. | Notes |
+|---|---|---|---|
+| `wallet_id` | string | yes | |
+| `id` | string | yes | |
+| `signed_psbt` | string | no | `proposal_psbt` signed elsewhere; absent = sign with the keys on this device |
+
+`proposal_psbt` carries the receiver's inputs finalized and this wallet's
+unsigned, with their UTXO and derivation data restored for a hardware or
+air-gap signer (`sign_psbt` and `sign_psbt_hw` accept it). A
+`signed_psbt` must be that same transaction. Frozen coins are refused. On
+a `completed` session it answers the same `txid` again without
+broadcasting.
+
+Returns: `{txid}`. Errors: `PAYJOIN_STATE` (not `proposal_ready`; or the
+wallet's history already has the Original, which the receiver may
+broadcast: record it with `payjoin_fallback`),
+`PAYJOIN_NEEDS_SIGNED_PSBT`, `PAYJOIN_INVALID_PSBT`, broadcast errors
+(the session keeps its state and `last_error`; retry).
+
+### `payjoin_fallback`
+
+**[payjoin]**, *opens*, *network*. Broadcast the Original; the session
+becomes `fallback`. Allowed in every state but `completed` (the payjoin
+spends the same coins). Retry-safe: a node that already has the
+transaction counts as success, and when the wallet's history already has
+the Original (the receiver broadcast it) nothing is sent. On a `fallback`
+session it answers the same `txid` again.
+
+| Param | Type | Req. |
+|---|---|---|
+| `wallet_id` | string | yes |
+| `id` | string | yes |
+
+Returns: `{txid}`. Errors: `PAYJOIN_STATE` (`completed`), a coin of the
+Original frozen since, broadcast errors (state kept, `last_error` set).
+
+### `payjoin_list`
+
+**[payjoin]**, *opens*. The wallet's sessions on the current network,
+newest first.
+
+| Param | Type | Req. |
+|---|---|---|
+| `wallet_id` | string | yes |
+
+Returns: `[PayjoinSession]`.
+
+### `payjoin_forget`
+
+**[payjoin]**, *opens*. Delete a session's record. Allowed before the
+Original has left this device (`original_exposed: false`) and once a
+transaction was broadcast (`completed`, `fallback`). In between it is
+refused with `PAYJOIN_ORIGINAL_EXPOSED`: the receiver holds a fully
+signed Original it can broadcast at any time, so the session ends only
+with `payjoin_finish` or `payjoin_fallback`.
+
+| Param | Type | Req. |
+|---|---|---|
+| `wallet_id` | string | yes |
+| `id` | string | yes |
+
+Returns: `null`. Errors: `PAYJOIN_NOT_FOUND`, `PAYJOIN_ORIGINAL_EXPOSED`.
 
 ## PSBT (Bitcoin co-signing)
 
