@@ -2343,7 +2343,7 @@ pub(crate) fn mock_electrum(network: Network) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use bdk_wallet::bitcoin::absolute::LockTime;
     use bdk_wallet::bitcoin::hashes::Hash;

@@ -77,11 +77,20 @@ pub fn sqlite_path(base: &Path) -> PathBuf {
 /// journal, a half-written new one and one set aside as unreadable.
 pub fn files(base: &Path) -> Vec<PathBuf> {
     let db = sqlite_path(base);
-    [".tmp", ".tmp-journal", ".broken", "-journal"]
-        .iter()
-        .map(|s| with_suffix(&db, s))
-        .chain(std::iter::once(db.clone()))
-        .collect()
+    [
+        ".tmp",
+        ".tmp-journal",
+        ".tmp-wal",
+        ".tmp-shm",
+        ".broken",
+        "-journal",
+        "-wal",
+        "-shm",
+    ]
+    .iter()
+    .map(|s| with_suffix(&db, s))
+    .chain(std::iter::once(db.clone()))
+    .collect()
 }
 
 /// `path` with `suffix` added to its file name.
@@ -89,6 +98,26 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(suffix);
     path.with_file_name(name)
+}
+
+/// Removes a write-ahead log (`-wal`, `-shm`) beside the database `db`
+/// before it opens. The engine never puts a wallet database in WAL mode,
+/// so such files are not its own; and SQLite before 3.54 can hand out
+/// stale memory when it opens a database together with a crafted `-wal`
+/// (RUSTSEC-2026-0459: the SQLite here is the one `bdk_chain`'s rusqlite
+/// 0.31 bundles).
+fn remove_foreign_wal(db: &Path) -> Result<(), OpenError> {
+    for suffix in ["-wal", "-shm"] {
+        let file = with_suffix(db, suffix);
+        if file.exists() {
+            eprintln!(
+                "[bitcoin] removing {}: wallet databases never use a write-ahead log",
+                file.display()
+            );
+            std::fs::remove_file(&file).map_err(|e| failed("Wallet database", e))?;
+        }
+    }
+    Ok(())
 }
 
 fn failed(what: &str, e: impl std::fmt::Display) -> OpenError {
@@ -105,6 +134,7 @@ pub(crate) fn open(
     change: &str,
     network: Network,
 ) -> Result<Opened, OpenError> {
+    remove_foreign_wal(path)?;
     if path.exists() {
         match load(path, recv, change, network) {
             Ok(Some(opened)) => return Ok(opened),
@@ -200,6 +230,7 @@ fn create(
     if tmp.exists() {
         std::fs::remove_file(&tmp).map_err(|e| failed("Wallet database", e))?;
     }
+    remove_foreign_wal(&tmp)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| failed("Wallet database", e))?;
     }
@@ -427,6 +458,22 @@ mod tests {
             open(&path, &[], RECV, CHANGE, Network::Testnet),
             Err(OpenError::Foreign)
         ));
+    }
+
+    /// RUSTSEC-2026-0459: a `-wal` beside a wallet database is not the
+    /// engine's, and never reaches SQLite.
+    #[test]
+    fn a_write_ahead_log_beside_the_database_is_removed_before_it_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = sqlite_path(&dir.path().join("w"));
+        drop(open(&path, &[], RECV, CHANGE, Network::Testnet).unwrap());
+        for suffix in ["-wal", "-shm"] {
+            std::fs::write(with_suffix(&path, suffix), b"crafted").unwrap();
+        }
+        assert!(open(&path, &[], RECV, CHANGE, Network::Testnet).is_ok());
+        assert!(!with_suffix(&path, "-wal").exists());
+        assert!(!with_suffix(&path, "-shm").exists());
+        assert!(files(&dir.path().join("w")).contains(&with_suffix(&path, "-wal")));
     }
 
     #[test]
