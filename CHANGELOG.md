@@ -7,6 +7,8 @@ with 0, any release may change the method contract.
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-11
+
 ### Added
 
 - Payjoin send, BIP 78 (v1) and BIP 77 (v2), behind the new default
@@ -136,6 +138,13 @@ with 0, any release may change the method contract.
   `check_original`, `proposal_facts`, `finalize`),
   `http::client_through`, `WalletManager::sign_payjoin_input`;
   `bitcoin::payjoin::HttpRequest` gains `method` and `proxy`.
+
+### Security
+
+- `serde_json` 1.0.157 and `url` 2.5.9 (RUSTSEC-2026-0650, -0649, -0659,
+  -0592). RUSTSEC-2026-0620 (`curve25519-dalek` 4.1 through LWK's `age`)
+  is allowed with its reason in `deny.toml`: the affected AVX-512 backend
+  builds only on nightly.
 
 ## [0.4.0] — 2026-11-19
 
@@ -493,7 +502,8 @@ local Liquid regtest for development. Mainnet is refused by design.
 - Templar Protocol connector: the escrow account key and PSET inspection a
   wallet needs to connect to a site and sign loan transactions.
 
-[Unreleased]: https://github.com/0xB4LdW1n/templarlib/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/0xB4LdW1n/templarlib/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/0xB4LdW1n/templarlib/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/0xB4LdW1n/templarlib/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/0xB4LdW1n/templarlib/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/0xB4LdW1n/templarlib/compare/v0.1.0...v0.2.0
