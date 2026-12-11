@@ -5,6 +5,8 @@ pub mod device;
 #[cfg(feature = "hardware")]
 pub mod hardware;
 pub mod multisig;
+#[cfg(test)]
+mod parity_bdk030;
 #[cfg(feature = "payjoin")]
 pub mod payjoin;
 #[cfg(feature = "payjoin")]

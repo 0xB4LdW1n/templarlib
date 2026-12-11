@@ -1,0 +1,365 @@
+{
+  "builds": {
+    "consolidate_r1_5": {
+      "fee": 370,
+      "inputs": [
+        "d34d66d6090b80aeee9cf6669cbe818fcc775edbb94b0392aef48413b6557c6b:0",
+        "d34d66d6090b80aeee9cf6669cbe818fcc775edbb94b0392aef48413b6557c6b:1",
+        "d34d66d6090b80aeee9cf6669cbe818fcc775edbb94b0392aef48413b6557c6b:2"
+      ],
+      "lock_time": 200,
+      "outputs": [
+        [
+          "0014751e76e8199196d454941c45d1b3a323f1433bd6",
+          169630
+        ]
+      ],
+      "sequences": [
+        4294967293
+      ],
+      "version": 1
+    },
+    "drain_one_r2": {
+      "fee": 220,
+      "inputs": [
+        "d34d66d6090b80aeee9cf6669cbe818fcc775edbb94b0392aef48413b6557c6b:1"
+      ],
+      "lock_time": 200,
+      "outputs": [
+        [
+          "0014751e76e8199196d454941c45d1b3a323f1433bd6",
+          49780
+        ]
+      ],
+      "sequences": [
+        4294967293
+      ],
+      "signed_hex": "010000000001016b7c55b61384f4ae92034bb9db5e77cc8f81be9c66f69ceeae800b09d6664dd30100000000fdffffff0174c2000000000000160014751e76e8199196d454941c45d1b3a323f1433bd60247304402201a8ab33844f027edc60b758ed99a54d541e184f8a5e33f943dc3dffd5ab7431d02203ed76b72f8d9df17b7b5e749565eae10e152ad4f79ad76b2e5ec5ca5d6d8f2cd012103eeed205a69022fed4a62a02457f3699b19c06bf74bf801acc6d9ae84bc16a9e1c8000000",
+      "unsigned_hex": "01000000016b7c55b61384f4ae92034bb9db5e77cc8f81be9c66f69ceeae800b09d6664dd30100000000fdffffff0174c2000000000000160014751e76e8199196d454941c45d1b3a323f1433bd6c8000000",
+      "version": 1
+    },
+    "max_r3": {
+      "fee": 738,
+      "inputs": [
+        "d34d66d6090b80aeee9cf6669cbe818fcc775edbb94b0392aef48413b6557c6b:0",
+        "d34d66d6090b80aeee9cf6669cbe818fcc775edbb94b0392aef48413b6557c6b:1",
+        "d34d66d6090b80aeee9cf6669cbe818fcc775edbb94b0392aef48413b6557c6b:2"
+      ],
+      "lock_time": 200,
+      "outputs": [
+        [
+          "0014751e76e8199196d454941c45d1b3a323f1433bd6",
+          169262
+        ]
+      ],
+      "sequences": [
+        4294967293
+      ],
+      "version": 1
+    },
+    "op_return_r1": {
+      "fee": 159,
+      "inputs": [
+        "d34d66d6090b80aeee9cf6669cbe818fcc775edbb94b0392aef48413b6557c6b:2"
+      ],
+      "lock_time": 200,
+      "outputs": [
+        [
+          "0014744c9993900c8e098d599b315a9f667777e4f82a",
+          9841
+        ],
+        [
+          "0014751e76e8199196d454941c45d1b3a323f1433bd6",
+          10000
+        ],
+        [
+          "6a0774656d706c6172",
+          0
+        ]
+      ],
+      "sequences": [
+        4294967293
+      ],
+      "version": 1
+    },
+    "pay_120k_r2": {
+      "fee": 418,
+      "inputs": [
+        "d34d66d6090b80aeee9cf6669cbe818fcc775edbb94b0392aef48413b6557c6b:0",
+        "d34d66d6090b80aeee9cf6669cbe818fcc775edbb94b0392aef48413b6557c6b:1"
+      ],
+      "lock_time": 200,
+      "outputs": [
+        [
+          "001468a8fdde38a4d5325fa2f9b1cdc716737cc08537",
+          29582
+        ],
+        [
+          "0014751e76e8199196d454941c45d1b3a323f1433bd6",
+          120000
+        ]
+      ],
+      "sequences": [
+        4294967293
+      ],
+      "version": 1
+    },
+    "pay_30k_r0_1": {
+      "fee": 17,
+      "inputs": [
+        "d34d66d6090b80aeee9cf6669cbe818fcc775edbb94b0392aef48413b6557c6b:1"
+      ],
+      "lock_time": 200,
+      "outputs": [
+        [
+          "00145337d7bd6d520bffb8f7774f32447ef546b5fbb9",
+          19983
+        ],
+        [
+          "0014751e76e8199196d454941c45d1b3a323f1433bd6",
+          30000
+        ]
+      ],
+      "sequences": [
+        4294967293
+      ],
+      "version": 1
+    },
+    "pay_30k_r1": {
+      "fee": 141,
+      "inputs": [
+        "d34d66d6090b80aeee9cf6669cbe818fcc775edbb94b0392aef48413b6557c6b:1"
+      ],
+      "lock_time": 200,
+      "outputs": [
+        [
+          "00142f34aa1cf00a53b055a291a03a7d45f0a6988b52",
+          19859
+        ],
+        [
+          "0014751e76e8199196d454941c45d1b3a323f1433bd6",
+          30000
+        ]
+      ],
+      "sequences": [
+        4294967293
+      ],
+      "version": 1
+    },
+    "pay_30k_r5_5": {
+      "fee": 777,
+      "inputs": [
+        "d34d66d6090b80aeee9cf6669cbe818fcc775edbb94b0392aef48413b6557c6b:1"
+      ],
+      "lock_time": 200,
+      "outputs": [
+        [
+          "0014751e76e8199196d454941c45d1b3a323f1433bd6",
+          30000
+        ],
+        [
+          "0014b3910b705bdb9cc0765320fc4096e865e84ad2c8",
+          19223
+        ]
+      ],
+      "sequences": [
+        4294967293
+      ],
+      "version": 1
+    }
+  },
+  "funding": {
+    "amounts": [
+      100000,
+      50000,
+      20000
+    ],
+    "height": 100,
+    "tip": 200,
+    "txid": "d34d66d6090b80aeee9cf6669cbe818fcc775edbb94b0392aef48413b6557c6b"
+  },
+  "multisig": {
+    "change_descriptor": "wsh(sortedmulti(2,[73c5da0a/48'/1'/0'/2']tpubDFH9dgzveyD8zTbPUFuLrGmCydNvxehyNdUXKJAQN8x4aZ4j6UZqGfnqFrD4NqyaTVGKbvEW54tsvPTK2UoSbCC1PJY8iCNiwTL3RWZEheQ/1/*,[b8688df1/48'/1'/0'/2']tpubDEfobrrtptRTbKf4gysDhoabneABDTAcdj3Vbn4XwPsLE2pmqpizSPRG6zHsbAMuiSgWmWPsYCLHTKTPpyrGJ5rAoTpKoQNZcxodiPf2tSJ/1/*,[3f635a63/48'/1'/0'/2']tpubDFPtPArj4GzBEFHohegg1Xatrc1Fi9oSox5LzuSRX91miwQxuUrEpBxpvDRsmZYJKYFhgdK3UStsjC8JKXfUbMinjFqiEM4uNwzVaCaHpys/1/*))",
+    "external": [
+      "tb1qmv9kucx4tjtyfwddc3698p2flxqvts89n8kllr0hvdv7qs4z476s70nuf5",
+      "tb1q80kfzwjz9cu95wgvpd9qr8pmkasr8en00ldsy4f9fqryhug4swns0eek2a",
+      "tb1q82yt0ypaqzf4fhesr3zpqm3cxw29l4ep2he8tjtgqczgwc8c5yjsu6r8sa",
+      "tb1q4dxtudj0d98gawlaugl3fzn7468wgvfqsj7lup8fqvuzhw0ucgaqjuly0r",
+      "tb1qqevant99hafz2emw7qd9sg66nzvmjs4qnyl0a6urgvg3mmfacxls97sq9a"
+    ],
+    "internal": [
+      "tb1qp58f8l2cmpl8wx5ms7gcr7zfamsspr47rn45j4z3v6drakeffk6q6ezllu",
+      "tb1q4p97zsp4e8emyqtruzvefap66nrmkhmy76uat3a45pznmp8hj6hqfjljt6",
+      "tb1qq2tzrj967nj85dnp8plx9hra3pd3saeur72ydcaw2zrwflvfzjnstrmn79",
+      "tb1qcpp05q66vejtux8y4049ekx8rg9l80pw7nah6gz0f4pkxx86pqvs8jyza2",
+      "tb1q0ypqemdnf6umar6m3x4zyp3nzfr30t2277cxux9y2s93h3k0hnaqtpu88e"
+    ],
+    "policy_external": {
+      "contribution": {
+        "items": [],
+        "m": 2,
+        "n": 3,
+        "sorted": true,
+        "type": "PARTIAL"
+      },
+      "id": "hr5efva0",
+      "keys": [
+        {
+          "fingerprint": "73c5da0a"
+        },
+        {
+          "fingerprint": "b8688df1"
+        },
+        {
+          "fingerprint": "3f635a63"
+        }
+      ],
+      "satisfaction": {
+        "items": [],
+        "m": 2,
+        "n": 3,
+        "sorted": true,
+        "type": "PARTIAL"
+      },
+      "threshold": 2,
+      "type": "MULTISIG"
+    },
+    "receive_descriptor": "wsh(sortedmulti(2,[73c5da0a/48'/1'/0'/2']tpubDFH9dgzveyD8zTbPUFuLrGmCydNvxehyNdUXKJAQN8x4aZ4j6UZqGfnqFrD4NqyaTVGKbvEW54tsvPTK2UoSbCC1PJY8iCNiwTL3RWZEheQ/0/*,[b8688df1/48'/1'/0'/2']tpubDEfobrrtptRTbKf4gysDhoabneABDTAcdj3Vbn4XwPsLE2pmqpizSPRG6zHsbAMuiSgWmWPsYCLHTKTPpyrGJ5rAoTpKoQNZcxodiPf2tSJ/0/*,[3f635a63/48'/1'/0'/2']tpubDFPtPArj4GzBEFHohegg1Xatrc1Fi9oSox5LzuSRX91miwQxuUrEpBxpvDRsmZYJKYFhgdK3UStsjC8JKXfUbMinjFqiEM4uNwzVaCaHpys/0/*))"
+  },
+  "policy": {
+    "change_descriptor": "wsh(or_d(pk([73c5da0a/84'/1'/0']tpubDC8msFGeGuwnKG9Upg7DM2b4DaRqg3CUZa5g8v2SRQ6K4NSkxUgd7HsL2XVWbVm39yBA4LAxysQAm397zwQSQoQgewGiYZqrA9DsP4zbQ1M/1/*),and_v(v:pk([3f635a63/84'/1'/0']tpubDCgYNDYFCZpc5H8LExm81BQd8YcpJndx14YXjFV5XZrFxexwZKMVAycjDvmdLJELb6NgeVAM4UyGbqVqqdATXQh5FnYkS4C9DkzmFc9A86Z/1/*),older(12960))))",
+    "external": [
+      "tb1qtsjym0jgqxyzrkxk6d89jqxz605v9mqu0hqrdmg2kv7q65fn36gsdl4ajt",
+      "tb1qshrngcvhwjkn2mg943d96dmd2kkh0kntlax7xz8f70gjhhf07r4sr4wy2a",
+      "tb1q63ea6l4lhfs6mkqj9s09j8x065l3dyfrxq3gza4f3e8cqyjdl5eqdtdzzf"
+    ],
+    "policy_external": {
+      "contribution": {
+        "items": [],
+        "m": 1,
+        "n": 2,
+        "type": "PARTIAL"
+      },
+      "id": "6wfa5vxa",
+      "items": [
+        {
+          "contribution": {
+            "type": "NONE"
+          },
+          "fingerprint": "73c5da0a",
+          "id": "tr03wcjf",
+          "satisfaction": {
+            "type": "NONE"
+          },
+          "type": "ECDSASIGNATURE"
+        },
+        {
+          "contribution": {
+            "conditions": {
+              "1": [
+                {
+                  "csv": 12960
+                }
+              ]
+            },
+            "items": [
+              1
+            ],
+            "m": 2,
+            "n": 2,
+            "type": "PARTIAL"
+          },
+          "id": "ma9zd2vc",
+          "items": [
+            {
+              "contribution": {
+                "type": "NONE"
+              },
+              "fingerprint": "3f635a63",
+              "id": "7exqww0k",
+              "satisfaction": {
+                "type": "NONE"
+              },
+              "type": "ECDSASIGNATURE"
+            },
+            {
+              "contribution": {
+                "condition": {
+                  "csv": 12960
+                },
+                "type": "COMPLETE"
+              },
+              "id": "hwm4g28x",
+              "satisfaction": {
+                "type": "NONE"
+              },
+              "type": "RELATIVETIMELOCK",
+              "value": 12960
+            }
+          ],
+          "satisfaction": {
+            "items": [],
+            "m": 2,
+            "n": 2,
+            "type": "PARTIAL"
+          },
+          "threshold": 2,
+          "type": "THRESH"
+        }
+      ],
+      "satisfaction": {
+        "items": [],
+        "m": 1,
+        "n": 2,
+        "type": "PARTIAL"
+      },
+      "threshold": 1,
+      "type": "THRESH"
+    },
+    "receive_descriptor": "wsh(or_d(pk([73c5da0a/84'/1'/0']tpubDC8msFGeGuwnKG9Upg7DM2b4DaRqg3CUZa5g8v2SRQ6K4NSkxUgd7HsL2XVWbVm39yBA4LAxysQAm397zwQSQoQgewGiYZqrA9DsP4zbQ1M/0/*),and_v(v:pk([3f635a63/84'/1'/0']tpubDCgYNDYFCZpc5H8LExm81BQd8YcpJndx14YXjFV5XZrFxexwZKMVAycjDvmdLJELb6NgeVAM4UyGbqVqqdATXQh5FnYkS4C9DkzmFc9A86Z/0/*),older(12960))))"
+  },
+  "recorded_with": "bdk 0.30.2, templar-core 0.5.0",
+  "software": {
+    "external": [
+      "tb1q6rz28mcfaxtmd6v789l9rrlrusdprr9pqcpvkl",
+      "tb1qd7spv5q28348xl4myc8zmh983w5jx32cjhkn97",
+      "tb1qxdyjf6h5d6qxap4n2dap97q4j5ps6ua8sll0ct",
+      "tb1qynpgs6wap6h9uvy7j0xlesew2w82qn038zm5km",
+      "tb1q677973lw0w796gttpy52f296jqaaksz0555pg2",
+      "tb1qr7scvm07ta0ldzlrmk7rnmc9lk356yar6zfu45",
+      "tb1q4e9q5taxnsvc6m0uxv6h75mkzvnkxeqkckuztr",
+      "tb1qfsryn6hh2yhpxpp7m9dh54x89wettyfk45jn6y",
+      "tb1qk9ca9jh7a2muk2venu26qsc2an5cvnwpetqelf",
+      "tb1ql483wsftk62xvt4k5w608h2w9yy2nrnmjlzzx9"
+    ],
+    "internal": [
+      "tb1q9u62588spffmq4dzjxsr5l297znf3z6j5p2688",
+      "tb1qkwgskuzmmwwvqajnyr7yp9hgvh5y45kg8wvdmd",
+      "tb1q2vma00td2g9llw8hwa8ny3r774rtt7aenfn5zu",
+      "tb1qdz50mh3c5n2nyhazlxcum3ckwd7vppfhn27xp0",
+      "tb1qw3xfnyuspj8qnr2envc448mxwam7f7p2hv6d8x"
+    ],
+    "pub_info": {
+      "derivation_path": "m/84'/1'/0'",
+      "fingerprint": "73c5da0a",
+      "receive_descriptor": "wpkh([73c5da0a/84'/1'/0']tpubDC8msFGeGuwnKG9Upg7DM2b4DaRqg3CUZa5g8v2SRQ6K4NSkxUgd7HsL2XVWbVm39yBA4LAxysQAm397zwQSQoQgewGiYZqrA9DsP4zbQ1M/0/*)",
+      "xpub": "tpubDC8msFGeGuwnKG9Upg7DM2b4DaRqg3CUZa5g8v2SRQ6K4NSkxUgd7HsL2XVWbVm39yBA4LAxysQAm397zwQSQoQgewGiYZqrA9DsP4zbQ1M",
+      "zpub": "vpub5Y6cjg78GGuNLsaPhmYsiw4gYX3HoQiRBiSwDaBXKUafCt9bNwWQiitDk5VZ5BVxYnQdwoTyXSs2JHRPAgjAvtbBrf8ZhDYe2jWAqvZVnsc"
+    }
+  },
+  "watch_only": {
+    "external": [
+      "tb1qjgx204hxfwuse548jc34fjzg6ffq8pvrqwlex4",
+      "tb1qdz087gr9rthdz0uu5pekjuc7ada86d95fmhdh0",
+      "tb1qurg4y55dpv5z80yhgmjqq6gw83gujt5rg5zr3q",
+      "tb1qql4qn3nmlzr77c8s6xv52jhr83hnd7dpsx6t2w",
+      "tb1q5tqmjggqq6ea5f6mdsmr0lmal3ugz30npm3d89"
+    ],
+    "internal": [
+      "tb1qmapywu8v8uztsqk4j8f5sarjzm2j9r04n8lauv",
+      "tb1qeatvu72kycj89p76z49qk64qg96dctna6e59ac",
+      "tb1qlmqv387d47jkywnlk696yh8qec4crwtg5c3kuc"
+    ],
+    "receive_descriptor": "wpkh([b8688df1/84'/1'/0']tpubDDA3frU31t8hSUKpX7UmhvJuDGG1r7UNzx85fQ49Xa15ax6Yby2sLQYCwCDWgdXQeb4iK8EZGKwRHDdKZTgvpHNi5WeUQn5ZBpEFSnM8FkE/0/*)"
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "v": 2,
+  "salt": "c87a4c1abdce673a78a2da39b41ce7e7",
+  "verifier": {
+    "v": 1,
+    "nonce": "3e8ad866af4ca2a4e5fa36aeecf05ca556ba81b6063328ce",
+    "ct": "96e1ad1e688602ec2d2e117dc5bcace4916e1183690ae0e38b2e70ee572fa3322c5491c24160836abf"
+  },
+  "kdf": {
+    "m": 8192,
+    "t": 1,
+    "p": 1
+  }
+}

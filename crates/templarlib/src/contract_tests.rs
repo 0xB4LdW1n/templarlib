@@ -10470,3 +10470,171 @@ mod payjoin_send {
         }
     }
 }
+
+// ── A data directory from an older engine ────────────────────────────────────
+
+/// The wallets [`make_reference_data_dir`] creates: name, and how many
+/// receive addresses it shows past the first.
+const REFERENCE_WALLETS: [(&str, usize); 3] = [
+    ("Ref software", 4),
+    ("Ref watch-only", 2),
+    ("Ref multisig", 3),
+];
+
+/// The receive addresses a wallet shows: the current one, then `fresh`
+/// ones. Returns every address shown, in order.
+fn show_receive_addresses(env: &mut TestEnv, id: &str, fresh: usize) -> Vec<Value> {
+    let mut shown = vec![env.ok(
+        "generate_receive_address",
+        json!({ "wallet_id": id, "asset": "BTC" }),
+    )];
+    for _ in 0..fresh {
+        shown.push(env.ok(
+            "generate_receive_address",
+            json!({ "wallet_id": id, "asset": "BTC", "fresh": true }),
+        ));
+    }
+    shown
+}
+
+/// Creates, in `$TEMPLAR_REF_DATADIR`, a data directory with one wallet of
+/// each Bitcoin store kind (software, watch-only, multisig), each with
+/// receive addresses shown and never paid, and writes what was shown to
+/// `reference.json` beside them. Run with the engine whose on-disk format
+/// a newer one must read; [`check_reference_data_dir`] then checks a copy
+/// with the newer engine. Test keys only.
+#[test]
+#[ignore = "writes a reference data directory; needs TEMPLAR_REF_DATADIR"]
+fn make_reference_data_dir() {
+    let dir = PathBuf::from(std::env::var("TEMPLAR_REF_DATADIR").expect("TEMPLAR_REF_DATADIR"));
+    assert!(
+        !dir.exists() || std::fs::read_dir(&dir).unwrap().next().is_none(),
+        "{} must be empty",
+        dir.display()
+    );
+    let mut env = TestEnv::kept(dir.clone());
+    let version = env.ok("version", json!({}));
+    let mut wallets = Vec::new();
+
+    let id = env.ok(
+        "create_wallet",
+        json!({ "name": REFERENCE_WALLETS[0].0, "mnemonic": MNEMONIC, "liquid": false }),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wallets.push((id, REFERENCE_WALLETS[0]));
+
+    // Any account key makes a watch-only wallet; a cosigner export is one.
+    let (btc_b, _) = cosigner_keys(&mut env, MNEMONIC_B);
+    let wo = env.ok(
+        "create_watch_only_wallet",
+        json!({
+            "name": REFERENCE_WALLETS[1].0,
+            "recv_desc": format!("wpkh({btc_b}/0/*)"),
+            "change_desc": format!("wpkh({btc_b}/1/*)"),
+        }),
+    );
+    wallets.push((wo["id"].as_str().unwrap().to_string(), REFERENCE_WALLETS[1]));
+
+    let (btc_a, _) = cosigner_keys(&mut env, MNEMONIC);
+    let ms = env.ok(
+        "create_multisig_wallet",
+        json!({
+            "name": REFERENCE_WALLETS[2].0,
+            "required_sigs": 2,
+            "total_signers": 2,
+            "cosigner_xpubs": [btc_a, btc_b],
+            "local_mnemonics": [MNEMONIC, MNEMONIC_B],
+        }),
+    );
+    wallets.push((ms["id"].as_str().unwrap().to_string(), REFERENCE_WALLETS[2]));
+
+    let mut shown = serde_json::Map::new();
+    for (id, (name, fresh)) in &wallets {
+        env.ok("open_wallet", json!({ "wallet_id": id }));
+        let addrs = show_receive_addresses(&mut env, id, *fresh);
+        shown.insert(
+            id.clone(),
+            json!({ "name": name, "shown": addrs.iter().map(|a| json!({
+                "address": a["address"], "index": a["index"],
+            })).collect::<Vec<_>>() }),
+        );
+    }
+    std::fs::write(
+        dir.join("reference.json"),
+        serde_json::to_string_pretty(&json!({ "engine": version, "wallets": shown })).unwrap(),
+    )
+    .unwrap();
+}
+
+/// Checks a copy of a [`make_reference_data_dir`] directory with this
+/// engine: every wallet opens, its current receive address is the last one
+/// shown, and a fresh one is the next, never shown.
+fn check_reference(dir: PathBuf) {
+    let reference: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("reference.json")).unwrap())
+            .unwrap();
+    let mut env = TestEnv::kept(dir);
+    for (id, wallet) in reference["wallets"].as_object().unwrap() {
+        let shown = wallet["shown"].as_array().unwrap();
+        let last = shown.last().unwrap();
+        env.ok("open_wallet", json!({ "wallet_id": id }));
+        let current = env.ok(
+            "generate_receive_address",
+            json!({ "wallet_id": id, "asset": "BTC" }),
+        );
+        assert_eq!(current["address"], last["address"], "{}", wallet["name"]);
+        assert_eq!(current["index"], last["index"], "{}", wallet["name"]);
+        let fresh = env.ok(
+            "generate_receive_address",
+            json!({ "wallet_id": id, "asset": "BTC", "fresh": true }),
+        );
+        assert!(
+            shown.iter().all(|s| s["address"] != fresh["address"]),
+            "{}: fresh address {} was already shown",
+            wallet["name"],
+            fresh["address"]
+        );
+        assert_eq!(
+            fresh["index"].as_u64(),
+            last["index"].as_u64().map(|i| i + 1),
+            "{}",
+            wallet["name"]
+        );
+    }
+}
+
+/// [`check_reference`] on a copy of `$TEMPLAR_REF_DATADIR`.
+#[test]
+#[ignore = "checks a copy of a reference data directory; needs TEMPLAR_REF_DATADIR"]
+fn check_reference_data_dir() {
+    check_reference(PathBuf::from(
+        std::env::var("TEMPLAR_REF_DATADIR").expect("TEMPLAR_REF_DATADIR"),
+    ));
+}
+
+/// Copies `from` into `to`, recursively.
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// A data directory written by engine 0.5.0 (`tests/fixtures/datadir-0.5.0`,
+/// made by [`make_reference_data_dir`]: test keys, a test vault) opens with
+/// this engine, and no wallet hands out again an address it already showed.
+#[test]
+fn a_data_directory_from_engine_0_5_keeps_its_shown_addresses() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/datadir-0.5.0");
+    let dir = tempfile::tempdir().unwrap();
+    copy_dir(&fixture, dir.path());
+    check_reference(dir.path().to_path_buf());
+}

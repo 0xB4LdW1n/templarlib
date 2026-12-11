@@ -1,0 +1,68 @@
+{
+  "engine": "0.5.0",
+  "wallets": {
+    "0b54e17a": {
+      "name": "Ref software",
+      "shown": [
+        {
+          "address": "tb1q6rz28mcfaxtmd6v789l9rrlrusdprr9pqcpvkl",
+          "index": 0
+        },
+        {
+          "address": "tb1qd7spv5q28348xl4myc8zmh983w5jx32cjhkn97",
+          "index": 1
+        },
+        {
+          "address": "tb1qxdyjf6h5d6qxap4n2dap97q4j5ps6ua8sll0ct",
+          "index": 2
+        },
+        {
+          "address": "tb1qynpgs6wap6h9uvy7j0xlesew2w82qn038zm5km",
+          "index": 3
+        },
+        {
+          "address": "tb1q677973lw0w796gttpy52f296jqaaksz0555pg2",
+          "index": 4
+        }
+      ]
+    },
+    "0fca92aa": {
+      "name": "Ref multisig",
+      "shown": [
+        {
+          "address": "tb1qqupscpclltkrllajaz553fvjxk8ymuyhgkfafhal3eeazglkh95savv5dk",
+          "index": 0
+        },
+        {
+          "address": "tb1qmrra6ad3u2l5ggg2w0v8z6zj6nz6c0frrvxylega7cc07p3z7sds0f0y2a",
+          "index": 1
+        },
+        {
+          "address": "tb1qn3s42dsxhc4w2cv89uzc8e3gxv7hdd9ucg53jmsngragqxsq3lqsmf3u92",
+          "index": 2
+        },
+        {
+          "address": "tb1q4ns03e4m7nxnu7zfu2qw99lrwj8ztr332wszhrflh5nkwvrttszstj04n5",
+          "index": 3
+        }
+      ]
+    },
+    "c8b3b337": {
+      "name": "Ref watch-only",
+      "shown": [
+        {
+          "address": "tb1qg2l990rzkpyqa4dkrq4dddv059a60hczlp9h56",
+          "index": 0
+        },
+        {
+          "address": "tb1q272cepxx3kh3v2y2xtqwgcsqgkw78afp8weqcy",
+          "index": 1
+        },
+        {
+          "address": "tb1qjq3hgd0j5rgjtstmnwg2nqv20qtx6arnz2jwvx",
+          "index": 2
+        }
+      ]
+    }
+  }
+}
