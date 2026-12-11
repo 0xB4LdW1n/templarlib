@@ -3142,7 +3142,7 @@ dependencies = [
 
 [[package]]
 name = "templar-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -3180,7 +3180,7 @@ dependencies = [
 
 [[package]]
 name = "templarlib"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bdk_wallet",
  "bhttp",

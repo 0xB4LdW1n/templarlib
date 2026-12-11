@@ -7,6 +7,59 @@ with 0, any release may change the method contract.
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-11
+
+### Changed
+
+- The Bitcoin wallet runs on `bdk_wallet` 3.2 (`bdk_chain` 0.23,
+  `bdk_electrum` 0.24) instead of BDK 0.30. The tree holds one `bitcoin`
+  0.32, `miniscript` 12, `secp256k1` 0.29, `electrum-client` 0.25 and
+  `rustls` 0.23, shared with LWK and the payjoin crate (whose PSBT type is
+  now the wallet's). Addresses, descriptors, account keys, transaction
+  version (1), nSequence and nLockTime are as before; a test checks them,
+  and the builds on given coins, against what BDK 0.30 recorded
+  (`tests/fixtures/bdk030_parity.json`).
+- Each Bitcoin wallet is kept in one SQLite file per network,
+  `<old directory>.sqlite` beside the sled directory an older engine used.
+  On first open the file takes the last shown receive and change index
+  from that directory, so an address already shown is never handed out
+  again; its history comes back with the next sync. The sled directory is
+  only read: an engine 0.5 still opens it. A file that cannot be read is
+  set aside as `.sqlite.broken` and started again; `delete_wallet`
+  removes the SQLite files and the old directory.
+- `sync_wallet` asks the Bitcoin Electrum server without holding the
+  engine lock, so other calls go on meanwhile (the third exception in
+  [CLAUDE.md](CLAUDE.md) §1). If another wallet was opened, or this one
+  reopened, in that time, both outcomes are `error: the wallet changed
+  while it was syncing; sync again` and nothing is applied.
+- A transaction the engine broadcasts is in the wallet's history at once,
+  not after the next sync: the coins it spends leave `list_utxos` and the
+  balance, and its change is listed, unconfirmed. This includes a payjoin
+  Original sent as the fallback and a payjoin cancellation.
+- Fees are priced on the transaction's exact weight; BDK 0.30 rounded its
+  size up to whole vbytes. A build can pay up to one vbyte's worth less
+  (at least the minimum relay fee at 1 sat/vB); the change keeps the
+  difference.
+- A build pays its change to the first unused change address; BDK 0.30
+  took a new one for every build, even one never sent.
+
+### Removed
+
+- `templar-core`: `WalletManager::from_hw_profile`,
+  `WalletManager::from_hardware_wallet`,
+  `watch_only::create_watch_only_wallet` and `watch_only::get_address`,
+  unused helpers on the shared sled database.
+
+### Security
+
+- The old TLS stack of BDK 0.30's Electrum client (rustls 0.21,
+  rustls-webpki 0.101, webpki 0.22, webpki-roots 0.22) is gone, and with
+  it the seven advisories `deny.toml` and `.cargo/audit.toml` ignored.
+- RUSTSEC-2026-0459 (SQLite before 3.54, bundled through `bdk_chain`'s
+  `rusqlite` 0.31) is accepted: it needs a crafted `-wal` file beside a
+  wallet database, and the engine removes any `-wal` or `-shm` file
+  before opening one. See [SECURITY.md](SECURITY.md).
+
 ## [0.5.0] — 2026-12-11
 
 ### Added
@@ -502,7 +555,8 @@ local Liquid regtest for development. Mainnet is refused by design.
 - Templar Protocol connector: the escrow account key and PSET inspection a
   wallet needs to connect to a site and sign loan transactions.
 
-[Unreleased]: https://github.com/0xB4LdW1n/templarlib/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/0xB4LdW1n/templarlib/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/0xB4LdW1n/templarlib/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/0xB4LdW1n/templarlib/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/0xB4LdW1n/templarlib/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/0xB4LdW1n/templarlib/compare/v0.2.0...v0.3.0
