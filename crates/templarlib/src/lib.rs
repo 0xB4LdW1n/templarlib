@@ -202,6 +202,12 @@ impl TemplarLib {
         if method == "payjoin_receive_step" {
             return handlers::payjoin_receive::step_unlocked(&self.state, params);
         }
+        // A Bitcoin sync waits on Electrum for seconds: the same shape, the
+        // network part without the lock (docs/ARCHITECTURE.md, "Bitcoin
+        // sync and the lock").
+        if method == "sync_wallet" {
+            return handlers::wallet_ops::sync_unlocked(&self.state, params);
+        }
         match self.state.lock() {
             Ok(mut state) => dispatch::dispatch(&mut state, method, params),
             Err(poisoned) => {

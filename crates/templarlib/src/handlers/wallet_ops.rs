@@ -1,8 +1,16 @@
 //! Open wallet — initialize BDK + LWK managers from registry entry.
 
-use templar_core::{LiquidWalletManager, WalletManager, WalletProfile};
+use std::sync::{Mutex, PoisonError};
 
+use serde_json::Value;
+use templar_core::{
+    BitcoinSyncRequest, BitcoinSyncUpdate, LiquidWalletManager, TemplarError, WalletManager,
+    WalletProfile,
+};
+
+use crate::handlers::asset_names;
 use crate::state::{AppState, ChainSyncOutcome};
+use crate::types::{SyncOutcomeDto, WalletIdParams};
 
 /// Open a wallet by ID — initializes WalletManager and optionally LiquidWalletManager.
 /// Stores them in `state.bitcoin` and `state.liquid`.
@@ -198,19 +206,118 @@ pub fn open_wallet(state: &mut AppState, wallet_id: &str) -> Result<(), String> 
     Ok(())
 }
 
-/// Sync BTC wallet (blocking — BDK RefCell requires single-threaded access).
-///
-/// A missing manager is only `Skipped` when the active wallet legitimately has
-/// no Bitcoin side (a Liquid-only ct() entry). For every other profile it is
-/// an `Error` — silently returning Ok here let the footer go green without a
-/// Bitcoin wallet ever opening (e.g. sled lock held by another process).
-pub fn sync_bitcoin(state: &mut AppState) -> ChainSyncOutcome {
-    if let Some(mgr) = state.bitcoin.as_mut() {
-        return match mgr.sync() {
-            Ok(()) => ChainSyncOutcome::Ok,
-            Err(e) => ChainSyncOutcome::Error(e.to_string()),
+/// What a sync reports on a chain whose wallet was closed or replaced
+/// while the network ran: its answer belongs to none of what is open now.
+const WALLET_CHANGED: &str = "the wallet changed while it was syncing; sync again";
+
+/// `sync_wallet` under one hold of the engine lock (`dispatch`).
+/// [`sync_unlocked`] runs the same three steps with the Bitcoin network
+/// traffic outside the lock.
+pub fn sync_wallet(state: &mut AppState, wallet_id: &str) -> Result<SyncOutcomeDto, String> {
+    let request = begin_sync(state, wallet_id)?;
+    let fetched = request.map(BitcoinSyncRequest::fetch);
+    Ok(finish_sync(state, wallet_id, fetched))
+}
+
+/// `sync_wallet` from `TemplarLib::call`, the third exception to the
+/// engine lock (`CLAUDE.md` §1; docs/ARCHITECTURE.md, "Bitcoin sync and
+/// the lock"). The lock is held to open the wallet and build the Bitcoin
+/// request, and again to apply what came back and sync Liquid. The
+/// Electrum round trips in between run on this thread and touch no wallet
+/// and no `AppState`.
+pub fn sync_unlocked(lock: &Mutex<AppState>, params: &Value) -> Value {
+    let relock = || lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let begun = {
+        let mut state = relock();
+        begin_from_params(&mut state, params)
+    };
+    let (wallet_id, request) = match begun {
+        Ok(begun) => begun,
+        Err(e) => return serde_json::json!({ "err": e }),
+    };
+    let fetched = request.map(BitcoinSyncRequest::fetch);
+    let mut state = relock();
+    let outcome = finish_sync(&mut state, &wallet_id, fetched);
+    drop(state);
+    serde_json::json!({ "ok": outcome })
+}
+
+fn begin_from_params(
+    state: &mut AppState,
+    params: &Value,
+) -> Result<(String, Option<BitcoinSyncRequest>), String> {
+    // The same gate `dispatch` puts in front of every method but `version`.
+    if let Some(err) = &state.startup_error {
+        return Err(err.clone());
+    }
+    let p: WalletIdParams = serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
+    let request = begin_sync(state, &p.wallet_id)?;
+    Ok((p.wallet_id, request))
+}
+
+/// Opens `wallet_id` unless it is the open one, and builds what its
+/// Bitcoin side asks the server (`None`: it has none).
+fn begin_sync(state: &mut AppState, wallet_id: &str) -> Result<Option<BitcoinSyncRequest>, String> {
+    if state.active_wallet_id.as_deref() != Some(wallet_id) {
+        open_wallet(state, wallet_id)?;
+    }
+    Ok(state.bitcoin.as_ref().map(WalletManager::sync_request))
+}
+
+/// Applies a fetched Bitcoin update to the wallet it was built for, syncs
+/// Liquid, and records both outcomes. Both chains are attempted even if
+/// one fails — a flaky Bitcoin server must not starve the Liquid side (or
+/// vice versa); each outcome is reported truthfully.
+fn finish_sync(
+    state: &mut AppState,
+    wallet_id: &str,
+    fetched: Option<Result<BitcoinSyncUpdate, TemplarError>>,
+) -> SyncOutcomeDto {
+    if state.active_wallet_id.as_deref() != Some(wallet_id) {
+        // Another wallet was opened, or this one closed: the outcomes of
+        // the open wallet are not this sync's to set.
+        let changed = ChainSyncOutcome::Error(WALLET_CHANGED.into()).to_wire();
+        return SyncOutcomeDto {
+            btc: changed.clone(),
+            liquid: changed,
         };
     }
+    let btc = match (state.bitcoin.as_mut(), fetched) {
+        // `apply_sync` refuses an update built for another instance (the
+        // wallet was reopened meanwhile).
+        (Some(mgr), Some(Ok(update))) => match mgr.apply_sync(update) {
+            Ok(()) => ChainSyncOutcome::Ok,
+            Err(e) => ChainSyncOutcome::Error(e.to_string()),
+        },
+        (Some(_), Some(Err(e))) => ChainSyncOutcome::Error(e.to_string()),
+        (None, Some(_)) | (Some(_), None) => ChainSyncOutcome::Error(WALLET_CHANGED.into()),
+        (None, None) => no_bitcoin_outcome(state),
+    };
+    let liquid = sync_liquid(state);
+    // The active order book's asset names, best-effort: a book without a
+    // registry, or out of reach, never fails the sync.
+    if state.liquid.is_some() {
+        asset_names::refresh(state);
+    }
+    state.last_sync_btc = Some(btc.clone());
+    state.last_sync_liquid = Some(liquid.clone());
+    state.last_sync_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs());
+    SyncOutcomeDto {
+        btc: btc.to_wire(),
+        liquid: liquid.to_wire(),
+    }
+}
+
+/// The Bitcoin outcome of a wallet with no Bitcoin manager open.
+///
+/// It is only `Skipped` when the active wallet legitimately has no Bitcoin
+/// side (a Liquid-only ct() entry). For every other profile it is an
+/// `Error` — silently returning Ok here let the footer go green without a
+/// Bitcoin wallet ever opening.
+fn no_bitcoin_outcome(state: &AppState) -> ChainSyncOutcome {
     if active_wallet_is_liquid_only(state) {
         return ChainSyncOutcome::Skipped;
     }

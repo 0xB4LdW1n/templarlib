@@ -28,10 +28,10 @@ use crate::types::{
     GetTestServerParams, InspectPsbtParams, IssueAssetParams, ListActivityParams, ListUtxosParams,
     OpenWalletParams, PreviewFeeBumpParams, PreviewTxParams, PsetParams, ReissueAssetParams,
     RenameWalletParams, ReregisterAssetParams, SendTxParams, SetLiquidNetworkParams,
-    SetTestServerParams, SetUtxosFrozenParams, SignPsbtParams, SyncOutcomeDto,
-    TestServerFaucetParams, TxOutputSpec, UrDecodePartsParams, UrPsbtEncodeParams,
-    UrPsetEncodeParams, ValidateCosignerKeyParams, VaultKeyParams, VaultPassphraseParams,
-    VerifyBackupParams, WalletIdParams,
+    SetTestServerParams, SetUtxosFrozenParams, SignPsbtParams, TestServerFaucetParams,
+    TxOutputSpec, UrDecodePartsParams, UrPsbtEncodeParams, UrPsetEncodeParams,
+    ValidateCosignerKeyParams, VaultKeyParams, VaultPassphraseParams, VerifyBackupParams,
+    WalletIdParams,
 };
 #[cfg(feature = "hardware")]
 use crate::types::{
@@ -289,31 +289,8 @@ fn try_dispatch(state: &mut AppState, method: &str, params: &Value) -> Result<Va
         "sync_wallet" => {
             let p: WalletIdParams =
                 serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
-            if state.active_wallet_id.as_deref() != Some(&p.wallet_id) {
-                wallet_ops::open_wallet(state, &p.wallet_id)?;
-            }
-            // Attempt both chains even if one fails — a flaky Bitcoin server
-            // must not starve the Liquid side (or vice versa). Report each
-            // outcome truthfully instead of collapsing to one success flag;
-            // the call itself only fails when the wallet could not be opened.
-            let btc = wallet_ops::sync_bitcoin(state);
-            let liquid = wallet_ops::sync_liquid(state);
-            // The active order book's asset names, best-effort: a book
-            // without a registry, or out of reach, never fails the sync.
-            if state.liquid.is_some() {
-                asset_names::refresh(state);
-            }
-            state.last_sync_btc = Some(btc.clone());
-            state.last_sync_liquid = Some(liquid.clone());
-            state.last_sync_at = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()
-                .map(|d| d.as_secs());
-            let outcome = SyncOutcomeDto {
-                btc: btc.to_wire(),
-                liquid: liquid.to_wire(),
-            };
-            Ok(serde_json::to_value(outcome).unwrap())
+            // `TemplarLib::call` runs it as `wallet_ops::sync_unlocked`.
+            wallet_ops::sync_wallet(state, &p.wallet_id).map(|v| serde_json::to_value(v).unwrap())
         }
 
         // ── Dashboard ────────────────────────────────────────────────────────

@@ -2510,6 +2510,113 @@ fn on_a_labs_regtest_every_network_name_is_regtest() {
 /// under `bitcoin-regtest/`, the lab's Electrum server, regtest addresses,
 /// and Liquid on the lab's regtest. Nothing of the testnet side may be
 /// reused.
+/// A loopback Electrum server on Bitcoin regtest that answers the genesis
+/// check, then holds the first chain request: it says so on the returned
+/// receiver and answers it (with an error) once the sender is used.
+fn stalling_electrum() -> (
+    String,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    use std::io::{BufRead, BufReader, Write};
+    let header = bdk_wallet::bitcoin::consensus::encode::serialize_hex(
+        &bdk_wallet::bitcoin::constants::genesis_block(bdk_wallet::bitcoin::Network::Regtest)
+            .header,
+    );
+    let (asked_tx, asked) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = std::sync::Arc::new(std::sync::Mutex::new(released));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("tcp://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let (header, asked_tx, released) = (header.clone(), asked_tx.clone(), released.clone());
+            std::thread::spawn(move || {
+                let mut out = stream.try_clone().unwrap();
+                for line in BufReader::new(stream).lines() {
+                    let Ok(line) = line else { return };
+                    let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                        return;
+                    };
+                    let id = req["id"].clone();
+                    let answer = match req["method"].as_str() {
+                        Some("server.version") => {
+                            json!({"jsonrpc": "2.0", "id": id, "result": ["mock", "1.4"]})
+                        }
+                        Some("blockchain.block.header") => {
+                            json!({"jsonrpc": "2.0", "id": id, "result": header})
+                        }
+                        _ => {
+                            let _ = asked_tx.send(());
+                            let _ = released.lock().unwrap().recv();
+                            json!({"jsonrpc": "2.0", "id": id,
+                                   "error": {"code": -1, "message": "held"}})
+                        }
+                    };
+                    if writeln!(out, "{answer}").is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (url, asked, release)
+}
+
+/// `sync_wallet` through `TemplarLib::call` waits on the Bitcoin server
+/// without the engine lock (`CLAUDE.md` §1): other calls run meanwhile,
+/// and a wallet opened in between is not handed the sync's outcome.
+#[test]
+fn a_bitcoin_sync_leaves_the_engine_free_while_the_server_answers() {
+    let (electrum, asked, release) = stalling_electrum();
+    let mut env = TestEnv::new();
+    let id = env.create_test_wallet();
+    let other = env.ok(
+        "create_wallet",
+        json!({ "name": "Other", "mnemonic": "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong", "liquid": false }),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut config = lab_config(&"77".repeat(32));
+    config["networks"]["liquid-regtest"]["bitcoin_electrum_url"] = json!(electrum);
+    let lab = serve(std::sync::Arc::new(std::sync::Mutex::new((
+        200,
+        config.to_string(),
+    ))));
+    env.ok("set_test_server", json!({ "url": lab }));
+    env.ok("open_wallet", json!({ "wallet_id": id }));
+
+    let spare = AppState::new_for_test(env.dir.join("spare"));
+    let lock = std::sync::Mutex::new(std::mem::replace(&mut env.state, spare));
+    let outcome = std::thread::scope(|scope| {
+        let sync = scope.spawn(|| {
+            crate::handlers::wallet_ops::sync_unlocked(&lock, &json!({ "wallet_id": id }))
+        });
+        asked
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the sync reached the server");
+        // Held by the server, not by the lock: another call runs, and
+        // switches the wallet.
+        {
+            let mut state = lock.try_lock().expect("the lock is free during the sync");
+            let opened = dispatch(&mut state, "open_wallet", &json!({ "wallet_id": other }));
+            assert!(opened.get("ok").is_some(), "{opened}");
+        }
+        release.send(()).unwrap();
+        sync.join().unwrap()
+    });
+    env.state = lock.into_inner().unwrap();
+
+    let changed = "error: the wallet changed while it was syncing; sync again";
+    assert_eq!(outcome["ok"]["btc"], json!(changed), "{outcome}");
+    assert_eq!(outcome["ok"]["liquid"], json!(changed), "{outcome}");
+    // The open wallet keeps its own (never synced) state.
+    assert_eq!(env.state.active_wallet_id.as_deref(), Some(other.as_str()));
+    assert!(env.state.last_sync_btc.is_none() && env.state.last_sync_at.is_none());
+}
+
 #[test]
 fn a_wallet_created_before_joining_a_lab_reopens_on_the_labs_chains() {
     let mut env = TestEnv::new();

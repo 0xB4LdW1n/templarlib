@@ -43,7 +43,8 @@ pub use bitcoin::psbt::{
     PsbtOutputInfo, PsbtSignerInfo, UtxoStatus,
 };
 pub use bitcoin::wallet::{
-    BitcoinBackend, FeeBumpCapabilities, FeeBumpPlan, TxPreviewIo, WalletManager,
+    BitcoinBackend, BitcoinSyncRequest, BitcoinSyncUpdate, FeeBumpCapabilities, FeeBumpPlan,
+    TxPreviewIo, WalletManager,
 };
 pub use bitcoin::watch_only::{liquid_descriptor_from_wpkh, normalize_watch_only_descriptors};
 pub use config::AppConfig;

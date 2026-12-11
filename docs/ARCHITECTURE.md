@@ -120,11 +120,13 @@ managers and sync state.
 
 ## Threading
 
-BDK 0.30 is not thread-safe (`RefCell` inside), so the engine is one
-`Mutex<AppState>`. `TemplarLib` is `Send + Sync`: a host may share it
-behind an `Arc` and call it from any thread, but calls run one at a time,
-in lock order. A sync, a broadcast or a hardware-device prompt holds the
-lock for as long as it takes, and every other call waits. The Electrum
+The wallets (`bdk_wallet`, LWK), the registry and the session files change
+together, so the engine is one `Mutex<AppState>`. `TemplarLib` is
+`Send + Sync`: a host may share it behind an `Arc` and call it from any
+thread, but calls run one at a time, in lock order. A Liquid sync, a
+broadcast or a hardware-device prompt holds the lock for as long as it
+takes, and every other call waits; a Bitcoin sync and a payjoin round wait
+on the network without it (below). The Electrum
 clients carry socket timeouts (5 s Bitcoin, 8 s Liquid) so a stalled server
 cannot wedge the engine.
 
@@ -159,7 +161,7 @@ them to `handlers::payjoin::step_unlocked` and
    (receive) is checked against the wallet only if that wallet is still
    the open one; otherwise it is kept and checked by the next step.
 
-Nothing in step 2 touches a `WalletManager`, `AppState` or a sled
+Nothing in step 2 touches a `WalletManager`, `AppState` or a wallet
 database, and no thread is spawned: the HTTP request runs on the host's
 calling thread, so CLAUDE.md §1's rule that only `TemplarLib::call`
 reaches a wallet, under the lock, still holds; what changes is that this
@@ -173,6 +175,35 @@ The other receive calls that reach the network hold the lock, bounded:
 each relay at most once) and `payjoin_receive_finish` posts the signed
 proposal (30 s), so the signature and its post happen in one call with
 no other call in between.
+
+### Bitcoin sync and the lock
+
+A Bitcoin sync asks the Electrum server for every address up to the stop
+gap (200 unused) and for the history of each: seconds on a public
+server, during which a balance or a history read would otherwise wait.
+`TemplarLib::call` routes `sync_wallet` to
+`handlers::wallet_ops::sync_unlocked`, which
+
+1. under the lock: applies the startup-error gate, opens the wallet when
+   it is not the open one, and builds the Bitcoin request
+   (`WalletManager::sync_request`: plain data, tagged with the wallet
+   manager's instance);
+2. without the lock: connects to the backend's servers in turn (the
+   genesis check, then the scans: `BitcoinSyncRequest::fetch`, 5 s socket
+   timeout);
+3. under the lock again: if the requested wallet is no longer the open one,
+   reports `error: the wallet changed while it was syncing; sync again` on
+   both chains and changes nothing; otherwise applies the answer
+   (`WalletManager::apply_sync`, which refuses an answer built for another
+   instance of the wallet: reopened, or on another network), syncs Liquid
+   (under the lock, as before), refreshes the order book's asset names and
+   records both outcomes.
+
+Two syncs may overlap; each answer is applied on its own, and
+`bdk_wallet` merges what it learns. A transaction the engine broadcasts
+meanwhile is already in the wallet's history (a broadcast records it), and
+a later sync confirms it. The `dispatch` route runs the same three steps
+inside the lock.
 
 ## Coins no transaction may spend
 

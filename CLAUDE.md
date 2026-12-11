@@ -5,18 +5,27 @@ breaking it loses funds, leaks a key or breaks a host silently. How the code
 is laid out: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). The method
 contract: [docs/API.md](docs/API.md).
 
-## 1. BDK 0.30 is not thread-safe
+## 1. One lock around the engine
 
-BDK 0.30 keeps `RefCell`s inside its wallet. While a sync runs, no other
-method may touch the same wallet. The whole engine therefore sits behind one
-`Mutex<AppState>` (`crates/templarlib/src/lib.rs`), and every call holds it
-for its full duration, with two named exceptions of one shape: `payjoin_step`
-and `payjoin_receive_step` build their request and apply the answer under the
-lock, and send the request without it (no wallet access, no `AppState`, no
-thread while unlocked; a received Original is checked under the lock; see
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#payjoin-rounds-and-the-lock),
-"Payjoin rounds and the lock"). They are the only exceptions; a new one needs
-the owner's decision.
+The wallets (`bdk_wallet`, LWK), the registry and the session files change
+together on a sync, a build or a broadcast, so the whole engine sits behind
+one `Mutex<AppState>` (`crates/templarlib/src/lib.rs`), and every call holds
+it for its full duration, with three named exceptions of one shape:
+
+- `payjoin_step` and `payjoin_receive_step` build their request and apply
+  the answer under the lock, and send the request without it (a received
+  Original is checked under the lock; see
+  [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#payjoin-rounds-and-the-lock),
+  "Payjoin rounds and the lock");
+- `sync_wallet` builds the Bitcoin sync request under the lock, asks the
+  Electrum server without it, and applies the answer and syncs Liquid under
+  the lock again; an answer for a wallet closed or reopened meanwhile is
+  refused (see
+  [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#bitcoin-sync-and-the-lock),
+  "Bitcoin sync and the lock").
+
+While unlocked they touch no wallet and no `AppState`, and start no thread.
+They are the only exceptions; a new one needs the owner's decision.
 
 - Never call into a `WalletManager` outside `TemplarLib::call`, and never
   hand a reference to `AppState`, a `WalletManager` or a
@@ -25,8 +34,9 @@ the owner's decision.
   call.
 - `TemplarLib::call` recovers a poisoned mutex on purpose: one panicking
   call must not lock a user out of their wallets. Keep it that way.
-- Miniscript works inside `wsh()` only. `tr()` script paths and `musig()`
-  need BDK 1.x; do not add them on 0.30.
+- Miniscript policies are built inside `wsh()` only. `tr()` script paths
+  and `musig()` are a design change of their own (signing, devices, the
+  policy compiler); do not add them in passing.
 
 ## 2. LWK stays on 0.20
 
