@@ -23,7 +23,7 @@ pub mod types;
 pub mod vault;
 
 // Re-exports for convenience
-pub use bdk::bitcoin::Txid as BitcoinTxid;
+pub use bdk_wallet::bitcoin::Txid as BitcoinTxid;
 #[cfg(feature = "hardware")]
 pub use bitcoin::device::{
     enumerate_native, hid_device_count, DeviceFamily, NativeDeviceInfo,

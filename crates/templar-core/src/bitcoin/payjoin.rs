@@ -26,8 +26,8 @@ use std::collections::BTreeSet;
 use std::str::FromStr;
 use std::time::Duration;
 
-use bdk::bitcoin::psbt::PartiallySignedTransaction as BdkPsbt;
-use bdk::bitcoin::{Address, Network, OutPoint, Script};
+use bdk_wallet::bitcoin::psbt::Psbt as BdkPsbt;
+use bdk_wallet::bitcoin::{Address, Network, OutPoint, Script};
 use payjoin::bitcoin as pjb;
 use payjoin::persist::{OptionalTransitionOutcome, SessionPersister};
 use payjoin::send::v2::{
@@ -38,7 +38,7 @@ use payjoin::{OhttpResponse, OutputSubstitution, PjParam};
 use serde::{Deserialize, Serialize};
 
 use crate::bitcoin::psbt::resolve_prevout;
-use crate::bitcoin::wallet::{refuse_frozen_inputs, reject_absurd_fee, WalletManager};
+use crate::bitcoin::wallet::{refuse_frozen_inputs, reject_absurd_fee};
 use crate::http::printable;
 
 /// The text is not a payment URI or address this wallet can read.
@@ -296,18 +296,18 @@ fn pj_uri(input: &str, network: Network) -> Result<payjoin::PjUri, String> {
         .map_err(|_| tagged(ERR_PAYJOIN_INVALID_URI, "the URI has no payjoin endpoint"))
 }
 
-// ── PSBTs across rust-bitcoin 0.30 / 0.32 ────────────────────────────────────
+// ── PSBTs of the wallet and of the crate ─────────────────────────────────────
 
-/// A BDK (rust-bitcoin 0.30) PSBT as the crate's (0.32) type.
+/// The wallet's PSBT as the crate's. One type since the engine moved to
+/// `bdk_wallet` (both on rust-bitcoin 0.32); kept as the one place the two
+/// meet.
 pub fn to_payjoin_psbt(psbt: &BdkPsbt) -> Result<pjb::Psbt, String> {
-    pjb::Psbt::from_str(&WalletManager::psbt_to_base64(psbt))
-        .map_err(|e| tagged(ERR_PAYJOIN_INVALID_PSBT, bounded(e)))
+    Ok(psbt.clone())
 }
 
-/// The crate's PSBT as BDK's.
+/// The crate's PSBT as the wallet's.
 pub fn from_payjoin_psbt(psbt: &pjb::Psbt) -> Result<BdkPsbt, String> {
-    WalletManager::psbt_from_base64(&psbt.to_string())
-        .map_err(|e| tagged(ERR_PAYJOIN_INVALID_PSBT, bounded(e)))
+    Ok(psbt.clone())
 }
 
 // ── The sender ───────────────────────────────────────────────────────────────
@@ -902,10 +902,15 @@ pub fn check_proposal(
         let prev = resolve_prevout(txin, input)
             .0
             .ok_or_else(|| "the Original lost its input data".to_string())?;
-        ours.insert(txin.previous_output, prev.value);
+        ours.insert(txin.previous_output, prev.value.to_sat());
     }
     let original_in: u64 = ours.values().sum();
-    let original_out: u64 = original.unsigned_tx.output.iter().map(|o| o.value).sum();
+    let original_out: u64 = original
+        .unsigned_tx
+        .output
+        .iter()
+        .map(|o| o.value.to_sat())
+        .sum();
     let original_fee = original_in
         .checked_sub(original_out)
         .ok_or_else(|| "the Original pays out more than it spends".to_string())?;
@@ -914,7 +919,7 @@ pub fn check_proposal(
         .output
         .iter()
         .filter(|o| is_mine(&o.script_pubkey))
-        .map(|o| o.value)
+        .map(|o| o.value.to_sat())
         .sum();
     let original_outflow = original_in.saturating_sub(original_own_out);
 
@@ -946,7 +951,7 @@ pub fn check_proposal(
             ));
         }
         receiver_in = receiver_in
-            .checked_add(prev.value)
+            .checked_add(prev.value.to_sat())
             .ok_or_else(|| "the proposal's inputs overflow".to_string())?;
         receiver_inputs += 1;
     }
@@ -954,7 +959,12 @@ pub fn check_proposal(
         return reject(format!("drops {missing}, an input of the Original"));
     }
 
-    let out_total: u64 = proposal.unsigned_tx.output.iter().map(|o| o.value).sum();
+    let out_total: u64 = proposal
+        .unsigned_tx
+        .output
+        .iter()
+        .map(|o| o.value.to_sat())
+        .sum();
     let fee = (own_in + receiver_in)
         .checked_sub(out_total)
         .ok_or_else(|| "the proposal pays out more than it spends".to_string())?;
@@ -963,7 +973,7 @@ pub fn check_proposal(
         .output
         .iter()
         .filter(|o| is_mine(&o.script_pubkey))
-        .map(|o| o.value)
+        .map(|o| o.value.to_sat())
         .sum();
     let outflow = own_in.saturating_sub(own_out);
     let allowed = original_outflow.saturating_add(terms.offered_contribution_sats);
@@ -975,11 +985,9 @@ pub fn check_proposal(
         ));
     }
     if !terms.output_substitution
-        && !proposal
-            .unsigned_tx
-            .output
-            .iter()
-            .any(|o| o.script_pubkey.as_script() == terms.payee && o.value >= terms.amount_sats)
+        && !proposal.unsigned_tx.output.iter().any(|o| {
+            o.script_pubkey.as_script() == terms.payee && o.value.to_sat() >= terms.amount_sats
+        })
     {
         return reject(format!(
             "no longer pays the payee {} sats, and the payee did not allow it to change its \
@@ -997,7 +1005,10 @@ pub fn check_proposal(
 }
 
 /// The payee's script for `address` on `network`.
-pub fn payee_script(address: &str, network: Network) -> Result<bdk::bitcoin::ScriptBuf, String> {
+pub fn payee_script(
+    address: &str,
+    network: Network,
+) -> Result<bdk_wallet::bitcoin::ScriptBuf, String> {
     Address::from_str(address)
         .map_err(|e| tagged(ERR_PAYJOIN_INVALID_URI, bounded(e)))?
         .require_network(network)
@@ -1008,8 +1019,10 @@ pub fn payee_script(address: &str, network: Network) -> Result<bdk::bitcoin::Scr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bdk::bitcoin::absolute::LockTime;
-    use bdk::bitcoin::{ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
+    use bdk_wallet::bitcoin::absolute::LockTime;
+    use bdk_wallet::bitcoin::{
+        Amount, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness,
+    };
 
     /// Expired BIP 77 URI from the crate's own test vectors (BIP 77).
     const V2_URI: &str = "bitcoin:2N47mmrWXsNBvQR6k78hWJoTji57zXwNcU7?pjos=0&pj=HTTPS://PAYJO.IN/TXJCGKTKXLUUZ%23EX1WKV8CEC-OH1QYPM59NK2LXXS4890SUAXXYT25Z2VAPHP0X7YEYCJXGWAG6UG9ZU6NQ-RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV";
@@ -1187,7 +1200,7 @@ mod tests {
     /// `outputs` (script byte, value), each input with its witness UTXO.
     fn psbt(inputs: &[(u8, u8, u64)], outputs: &[(u8, u64)]) -> BdkPsbt {
         let tx = Transaction {
-            version: 2,
+            version: bdk_wallet::bitcoin::transaction::Version::TWO,
             lock_time: LockTime::ZERO,
             input: inputs
                 .iter()
@@ -1201,7 +1214,7 @@ mod tests {
             output: outputs
                 .iter()
                 .map(|(s, v)| TxOut {
-                    value: *v,
+                    value: Amount::from_sat(*v),
                     script_pubkey: script(*s),
                 })
                 .collect(),
@@ -1209,7 +1222,7 @@ mod tests {
         let mut p = BdkPsbt::from_unsigned_tx(tx).unwrap();
         for (input, (_, s, v)) in p.inputs.iter_mut().zip(inputs) {
             input.witness_utxo = Some(TxOut {
-                value: *v,
+                value: Amount::from_sat(*v),
                 script_pubkey: script(*s),
             });
         }

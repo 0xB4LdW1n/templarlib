@@ -823,15 +823,21 @@ pub(super) fn fund(
 }
 
 /// Pays the peg-in address from the wallet's own Bitcoin.
-fn fund_pegin(state: &AppState, o: &mut StoredOrder, fee_rate: Option<f32>) -> Result<(), String> {
+fn fund_pegin(
+    state: &mut AppState,
+    o: &mut StoredOrder,
+    fee_rate: Option<f32>,
+) -> Result<(), String> {
     let view = BitcoinChainView::connect(&state.bitcoin_backend()).map_err(s)?;
     if let Some(raw) = native_of(o)?.pending_deposit_tx.clone() {
         // Signed before but not seen on chain: the same bytes again.
         let bytes = hex::decode(raw).map_err(|e| format!("Stored deposit: {e}"))?;
         view.broadcast_raw(&bytes).map_err(s)?;
     } else {
-        let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
         let holds = crate::handlers::holds::BtcHolds::of(state);
+        let names = super::chain_names(state);
+        let data_dir = state.data_dir.clone();
+        let btc = state.bitcoin.as_mut().ok_or("Bitcoin wallet not open")?;
         let amount = o.order.deposit_expected_sats;
         let mut psbt = btc
             .create_tx_multi(
@@ -841,25 +847,21 @@ fn fund_pegin(state: &AppState, o: &mut StoredOrder, fee_rate: Option<f32>) -> R
                 None,
                 &holds.left_out(),
             )
-            .map_err(|e| {
-                super::build_failure(holds.relabel(e), &super::chain_names(state), "the deposit")
-            })?;
+            .map_err(|e| super::build_failure(holds.relabel(e), &names, "the deposit"))?;
         if !btc.sign(&mut psbt).map_err(s)? {
             return Err("The deposit could not be fully signed by this wallet.".into());
         }
-        let tx = psbt.extract_tx();
+        let tx = psbt.extract_tx_unchecked_fee_rate();
         let spk = deposit_script(o)?;
-        if !tx
-            .output
-            .iter()
-            .any(|out| out.value == amount && out.script_pubkey.as_bytes() == spk.as_bytes())
-        {
+        if !tx.output.iter().any(|out| {
+            out.value.to_sat() == amount && out.script_pubkey.as_bytes() == spk.as_bytes()
+        }) {
             return Err("The signed deposit does not pay the deposit address.".into());
         }
-        let raw = bdk::bitcoin::consensus::encode::serialize(&tx);
-        o.order.txid_deposit = Some(tx.txid().to_string());
+        let raw = bdk_wallet::bitcoin::consensus::encode::serialize(&tx);
+        o.order.txid_deposit = Some(tx.compute_txid().to_string());
         native_mut(o)?.pending_deposit_tx = Some(hex::encode(&raw));
-        persist(&state.data_dir, o)?;
+        persist(&data_dir, o)?;
         btc.broadcast(tx).map_err(s)?;
     }
     eprintln!(

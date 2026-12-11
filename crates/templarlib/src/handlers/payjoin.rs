@@ -39,8 +39,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use bdk::bitcoin::psbt::PartiallySignedTransaction;
-use bdk::bitcoin::{OutPoint, Transaction, Txid};
+use bdk_wallet::bitcoin::psbt::Psbt;
+use bdk_wallet::bitcoin::{OutPoint, Transaction, Txid};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use templar_core::bitcoin::payjoin::{
@@ -107,15 +107,17 @@ pub(crate) type Transport =
 #[cfg(test)]
 pub(crate) type Broadcaster = Arc<dyn Fn(&Transaction) -> Result<(), String> + Send + Sync>;
 
-pub(crate) fn send_tx(
-    _state: &AppState,
-    btc: &WalletManager,
-    tx: Transaction,
-) -> Result<(), String> {
+/// Sends `tx` and records it in the open wallet's history, as unconfirmed.
+pub(crate) fn send_tx(state: &mut AppState, tx: Transaction) -> Result<(), String> {
     #[cfg(test)]
-    if let Some(hook) = &_state.payjoin_broadcast {
-        return hook(&tx);
+    if let Some(hook) = state.payjoin_broadcast.clone() {
+        hook(&tx)?;
+        if let Some(btc) = state.bitcoin.as_mut() {
+            btc.record_sent(tx);
+        }
+        return Ok(());
     }
+    let btc = state.bitcoin.as_mut().ok_or("Bitcoin wallet not open")?;
     btc.broadcast(tx).map(|_| ()).map_err(|e| e.to_string())
 }
 
@@ -360,12 +362,8 @@ impl Reservations {
     /// Refuses a PSBT that spends a reserved coin. `signing`: a proposal a
     /// session waits to have signed passes (signing is not spending; only
     /// `payjoin_finish` broadcasts it).
-    pub(crate) fn refuse_psbt(
-        &self,
-        psbt: &PartiallySignedTransaction,
-        signing: bool,
-    ) -> Result<(), String> {
-        if signing && self.proposals.contains(&psbt.unsigned_tx.txid()) {
+    pub(crate) fn refuse_psbt(&self, psbt: &Psbt, signing: bool) -> Result<(), String> {
+        if signing && self.proposals.contains(&psbt.unsigned_tx.compute_txid()) {
             return Ok(());
         }
         self.refuse(
@@ -404,14 +402,14 @@ pub(crate) fn reservations(state: &AppState, wallet_id: &str) -> Reservations {
         if file.session.state == PROPOSAL_READY {
             let proposal = file.session.proposal_psbt.as_deref().unwrap_or_default();
             if let Ok(p) = WalletManager::psbt_from_base64(proposal) {
-                out.proposals.insert(p.unsigned_tx.txid());
+                out.proposals.insert(p.unsigned_tx.compute_txid());
             }
         }
         // A signer outside the engine may sign the previewed cancellation
         // (sign_psbt, sign_psbt_hw); only payjoin_cancel broadcasts it.
         if let Some(draft) = &file.cancel {
             if let Ok(p) = WalletManager::psbt_from_base64(&draft.psbt) {
-                out.proposals.insert(p.unsigned_tx.txid());
+                out.proposals.insert(p.unsigned_tx.compute_txid());
             }
         }
     }
@@ -482,14 +480,14 @@ fn resolve_amount(uri: Option<u64>, given: Option<i64>) -> Result<u64, String> {
 }
 
 /// Sum of what `psbt`'s inputs spend, from their own data.
-fn input_total(psbt: &PartiallySignedTransaction) -> Result<u64, String> {
+fn input_total(psbt: &Psbt) -> Result<u64, String> {
     check_input_utxos(psbt).map_err(|e| tagged(ERR_PAYJOIN_INVALID_PSBT, e))?;
     let mut total = 0u64;
     for (txin, input) in psbt.unsigned_tx.input.iter().zip(&psbt.inputs) {
         let vout = txin.previous_output.vout as usize;
         let value = match (&input.non_witness_utxo, &input.witness_utxo) {
-            (Some(tx), _) => tx.output.get(vout).map(|o| o.value),
-            (None, Some(out)) => Some(out.value),
+            (Some(tx), _) => tx.output.get(vout).map(|o| o.value.to_sat()),
+            (None, Some(out)) => Some(out.value.to_sat()),
             (None, None) => None,
         }
         .ok_or_else(|| {
@@ -510,8 +508,8 @@ fn input_total(psbt: &PartiallySignedTransaction) -> Result<u64, String> {
 /// sane fee. Returns its fee.
 fn verify_original(
     btc: &WalletManager,
-    psbt: &PartiallySignedTransaction,
-    payee: &bdk::bitcoin::Script,
+    psbt: &Psbt,
+    payee: &bdk_wallet::bitcoin::Script,
     amount: u64,
     holds: &BtcHolds,
 ) -> Result<u64, String> {
@@ -540,14 +538,19 @@ fn verify_original(
         .output
         .iter()
         .filter(|o| o.script_pubkey.as_script() == payee)
-        .map(|o| o.value)
+        .map(|o| o.value.to_sat())
         .collect();
     if to_payee != [amount] {
         return invalid(format!(
             "the Original must pay the URI's address exactly once, {amount} sats"
         ));
     }
-    let out: u64 = psbt.unsigned_tx.output.iter().map(|o| o.value).sum();
+    let out: u64 = psbt
+        .unsigned_tx
+        .output
+        .iter()
+        .map(|o| o.value.to_sat())
+        .sum();
     let fee = input_total(psbt)?.checked_sub(out).ok_or_else(|| {
         tagged(
             ERR_PAYJOIN_INVALID_PSBT,
@@ -563,7 +566,7 @@ struct Payment {
     uri: pj::PaymentUri,
     endpoint: pj::PayjoinEndpoint,
     amount: u64,
-    payee: bdk::bitcoin::ScriptBuf,
+    payee: bdk_wallet::bitcoin::ScriptBuf,
 }
 
 /// Reads `uri` for a payjoin payment of `amount_sats` (none = the URI's):
@@ -612,8 +615,8 @@ fn payment(
 /// prediction), so a preview shows what the session will offer.
 fn fee_allowance(
     btc: &WalletManager,
-    psbt: &PartiallySignedTransaction,
-    payee: &bdk::bitcoin::Script,
+    psbt: &Psbt,
+    payee: &bdk_wallet::bitcoin::Script,
     fee_sats: u64,
 ) -> (u64, Option<usize>) {
     let change_index = psbt
@@ -621,7 +624,7 @@ fn fee_allowance(
         .output
         .iter()
         .position(|o| o.script_pubkey.as_script() != payee && btc.is_mine(&o.script_pubkey));
-    let change = change_index.map(|i| psbt.unsigned_tx.output[i].value);
+    let change = change_index.map(|i| psbt.unsigned_tx.output[i].value.to_sat());
     let allowance = match btc.signed_weight_estimate(psbt) {
         Some((weight, input)) => pj::fee_allowance(fee_sats, weight, input, change),
         None => 0,
@@ -635,7 +638,7 @@ fn fee_allowance(
 /// would; `None` otherwise (never an error: the preview stands either way).
 pub(crate) fn preview_allowance(
     btc: &WalletManager,
-    psbt: &PartiallySignedTransaction,
+    psbt: &Psbt,
     outputs: &crate::handlers::bitcoin::BtcOutputs,
     uri: &str,
 ) -> Option<i64> {
@@ -646,14 +649,20 @@ pub(crate) fn preview_allowance(
     if pj::payee_script(address, btc.network()).ok()? != payment.payee {
         return None;
     }
-    let out: u64 = psbt.unsigned_tx.output.iter().map(|o| o.value).sum();
+    let out: u64 = psbt
+        .unsigned_tx
+        .output
+        .iter()
+        .map(|o| o.value.to_sat())
+        .sum();
     let fee = input_total(psbt).ok()?.checked_sub(out)?;
     let (allowance, _) = fee_allowance(btc, psbt, &payment.payee, fee);
     i64::try_from(allowance).ok()
 }
 
-pub fn start(state: &AppState, p: &PayjoinStartParams) -> Result<PayjoinSessionDto, String> {
-    let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
+pub fn start(state: &mut AppState, p: &PayjoinStartParams) -> Result<PayjoinSessionDto, String> {
+    let holds = BtcHolds::of(state);
+    let btc = state.bitcoin.as_mut().ok_or("Bitcoin wallet not open")?;
     let wallet_id = state
         .active_wallet_id
         .clone()
@@ -671,7 +680,6 @@ pub fn start(state: &AppState, p: &PayjoinStartParams) -> Result<PayjoinSessionD
     }
     // Coins another open session holds are left out (or refused when
     // picked): two Originals must never spend the same coin.
-    let holds = BtcHolds::of(state);
 
     let original = match &p.signed_psbt {
         None => {
@@ -721,7 +729,7 @@ pub fn start(state: &AppState, p: &PayjoinStartParams) -> Result<PayjoinSessionD
         created_at: now as i64,
         expires_at: endpoint.expires_at.map(|t| t as i64),
         endpoint: endpoint.endpoint,
-        original_txid: original.unsigned_tx.txid().to_string(),
+        original_txid: original.unsigned_tx.compute_txid().to_string(),
         original_fee_sats: original_fee as i64,
         proposal_psbt: None,
         proposal: None,
@@ -814,7 +822,7 @@ fn on_chain(btc: &WalletManager, file: &SessionFile) -> (OnChain, bool) {
         let Some(tx) = details.transaction else {
             continue;
         };
-        let txid = tx.txid().to_string();
+        let txid = tx.compute_txid().to_string();
         let found = if file.cancel_txids.contains(&txid) {
             (4, OnChain::Cancel(txid))
         } else if txid == file.session.original_txid {
@@ -1194,8 +1202,8 @@ fn judge(
 /// wallet.
 fn io_rows(
     btc: &WalletManager,
-    psbt: &PartiallySignedTransaction,
-    original: &PartiallySignedTransaction,
+    psbt: &Psbt,
+    original: &Psbt,
     payee: &str,
 ) -> (Vec<PayjoinIoDto>, Vec<PayjoinIoDto>) {
     let own: BTreeSet<OutPoint> = original
@@ -1355,14 +1363,13 @@ pub(crate) fn spent_by_another(error: &str) -> bool {
 
 /// Broadcasts `tx`; on failure records the error in the session.
 fn broadcast(
-    state: &AppState,
-    btc: &WalletManager,
+    state: &mut AppState,
     path: &Path,
     file: &mut SessionFile,
     tx: Transaction,
 ) -> Result<String, String> {
-    let txid = tx.txid().to_string();
-    match send_tx(state, btc, tx) {
+    let txid = tx.compute_txid().to_string();
+    match send_tx(state, tx) {
         Ok(()) => Ok(txid),
         Err(e) if already_broadcast(&e) => Ok(txid),
         Err(e) => {
@@ -1373,7 +1380,7 @@ fn broadcast(
     }
 }
 
-pub fn finish(state: &AppState, p: &PayjoinFinishParams) -> Result<Value, String> {
+pub fn finish(state: &mut AppState, p: &PayjoinFinishParams) -> Result<Value, String> {
     let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
     let path = session_path(state, &p.wallet_id, &p.id)?;
     if state.payjoin_inflight.contains(&p.id) {
@@ -1419,14 +1426,16 @@ pub fn finish(state: &AppState, p: &PayjoinFinishParams) -> Result<Value, String
             let mut psbt = proposal;
             refuse_frozen_inputs(&psbt, &frozen).map_err(|e| e.to_string())?;
             check_input_utxos(&psbt).map_err(|e| e.to_string())?;
-            let finalized = btc.sign(&mut psbt).map_err(|e| e.to_string())?;
+            let finalized = btc
+                .sign_payjoin_proposal(&mut psbt)
+                .map_err(|e| e.to_string())?;
             if !finalized {
                 return Err(tagged(
                     ERR_PAYJOIN_NEEDS_SIGNED_PSBT,
                     "this wallet cannot sign alone: sign proposal_psbt and pass it as signed_psbt",
                 ));
             }
-            psbt.extract_tx()
+            psbt.extract_tx_unchecked_fee_rate()
         }
         Some(b64) => {
             let mut signed = WalletManager::psbt_from_base64(b64)
@@ -1442,12 +1451,12 @@ pub fn finish(state: &AppState, p: &PayjoinFinishParams) -> Result<Value, String
                 .map_err(|e| tagged(ERR_PAYJOIN_INVALID_PSBT, e))?
         }
     };
-    let txid = broadcast(state, btc, &path, &mut file, tx)?;
+    let txid = broadcast(state, &path, &mut file, tx)?;
     settle(&path, &mut file, COMPLETED, txid.clone())?;
     Ok(serde_json::json!({ "txid": txid }))
 }
 
-pub fn fallback(state: &AppState, p: &PayjoinFallbackParams) -> Result<Value, String> {
+pub fn fallback(state: &mut AppState, p: &PayjoinFallbackParams) -> Result<Value, String> {
     let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
     let path = session_path(state, &p.wallet_id, &p.id)?;
     let mut file = load(&path)?;
@@ -1483,7 +1492,12 @@ pub fn fallback(state: &AppState, p: &PayjoinFallbackParams) -> Result<Value, St
     // not move.
     refuse_frozen_inputs(&original, &state.frozen_on(CoinChain::Bitcoin))
         .map_err(|e| e.to_string())?;
-    let txid = broadcast(state, btc, &path, &mut file, original.extract_tx())?;
+    let txid = broadcast(
+        state,
+        &path,
+        &mut file,
+        original.extract_tx_unchecked_fee_rate(),
+    )?;
     match p.cause {
         Some(FallbackCause::User) => set_cause(
             &mut file.session,
@@ -1561,7 +1575,12 @@ fn cancel_view(
 ) -> Result<PayjoinCancelPreviewDto, String> {
     let psbt = WalletManager::psbt_from_base64(&draft.psbt).map_err(|e| e.to_string())?;
     let spent = input_total(&psbt)?;
-    let back: u64 = psbt.unsigned_tx.output.iter().map(|o| o.value).sum();
+    let back: u64 = psbt
+        .unsigned_tx
+        .output
+        .iter()
+        .map(|o| o.value.to_sat())
+        .sum();
     let fee = spent
         .checked_sub(back)
         .ok_or("the cancellation pays out more than it spends")?;
@@ -1569,7 +1588,9 @@ fn cancel_view(
         .unsigned_tx
         .output
         .first()
-        .and_then(|o| bdk::bitcoin::Address::from_script(&o.script_pubkey, btc.network()).ok())
+        .and_then(|o| {
+            bdk_wallet::bitcoin::Address::from_script(&o.script_pubkey, btc.network()).ok()
+        })
         .map(|a| a.to_string())
         .unwrap_or_default();
     let vsize = draft.vsize.max(1);
@@ -1598,10 +1619,10 @@ fn signed_cancel(draft: &CancelDraft) -> Result<Option<Transaction>, String> {
         .signed_tx
         .as_deref()
         .map(|hex| {
-            use bdk::bitcoin::hashes::hex::FromHex;
+            use bdk_wallet::bitcoin::hashes::hex::FromHex;
             let bytes = Vec::<u8>::from_hex(hex)
                 .map_err(|e| format!("the kept cancellation is unreadable: {e}"))?;
-            bdk::bitcoin::consensus::deserialize::<Transaction>(&bytes)
+            bdk_wallet::bitcoin::consensus::deserialize::<Transaction>(&bytes)
                 .map_err(|e| format!("the kept cancellation is unreadable: {e}"))
         })
         .transpose()
@@ -1613,7 +1634,7 @@ fn signed_cancel(draft: &CancelDraft) -> Result<Option<Transaction>, String> {
 /// cancellation signed earlier is answered as is without `fee_rate`; with
 /// one, the new build must replace that one too.
 pub fn cancel_preview(
-    state: &AppState,
+    state: &mut AppState,
     p: &PayjoinCancelPreviewParams,
 ) -> Result<PayjoinCancelPreviewDto, String> {
     let (btc, path, mut file, found) = load_for_cancel(state, &p.wallet_id, &p.id)?;
@@ -1646,10 +1667,11 @@ pub fn cancel_preview(
             (tx, view.fee_sats as u64)
         }
         None => (
-            original.clone().extract_tx(),
+            original.clone().extract_tx_unchecked_fee_rate(),
             file.session.original_fee_sats.max(0) as u64,
         ),
     };
+    let btc = state.bitcoin.as_mut().ok_or("Bitcoin wallet not open")?;
     let built = btc
         .create_void(&replaced, replaced_fee, p.fee_rate, &frozen)
         .map_err(|e| e.to_string())?;
@@ -1669,7 +1691,7 @@ pub fn cancel_preview(
 /// one signed before) and broadcasts it: the session is `cancelled` and its
 /// coins free. A failed broadcast leaves the session as it was, with
 /// `last_error`, the signed cancellation kept for the next try.
-pub fn cancel(state: &AppState, p: &PayjoinCancelParams) -> Result<Value, String> {
+pub fn cancel(state: &mut AppState, p: &PayjoinCancelParams) -> Result<Value, String> {
     let (btc, path, mut file, found) = load_for_cancel(state, &p.wallet_id, &p.id)?;
     if file.session.state == CANCELLED {
         return Ok(serde_json::json!({ "txid": file.session.txid }));
@@ -1739,7 +1761,7 @@ pub fn cancel(state: &AppState, p: &PayjoinCancelParams) -> Result<Value, String
                      signed_psbt",
                 ));
             }
-            psbt.extract_tx()
+            psbt.extract_tx_unchecked_fee_rate()
         }
     };
     if unsigned(&tx) != built.unsigned_tx {
@@ -1750,14 +1772,14 @@ pub fn cancel(state: &AppState, p: &PayjoinCancelParams) -> Result<Value, String
     }
     // Kept before it leaves: a broadcast whose answer is lost is still
     // recognised in the history, and a retry sends the same transaction.
-    let txid = tx.txid().to_string();
-    draft.signed_tx = Some(bdk::bitcoin::consensus::encode::serialize_hex(&tx));
+    let txid = tx.compute_txid().to_string();
+    draft.signed_tx = Some(bdk_wallet::bitcoin::consensus::encode::serialize_hex(&tx));
     file.cancel = Some(draft);
     if !file.cancel_txids.contains(&txid) {
         file.cancel_txids.push(txid.clone());
     }
     save(&path, &mut file)?;
-    broadcast(state, btc, &path, &mut file, tx)?;
+    broadcast(state, &path, &mut file, tx)?;
     set_cause(&mut file.session, REASON_CANCELLED, cancelled_reason(&txid));
     settle(&path, &mut file, CANCELLED, txid.clone())?;
     Ok(serde_json::json!({ "txid": txid }))
@@ -1860,8 +1882,8 @@ pub fn completed_txids(state: &AppState) -> BTreeSet<String> {
 mod tests {
     use std::str::FromStr;
 
-    use bdk::bitcoin::absolute::LockTime;
-    use bdk::bitcoin::{OutPoint, Transaction, TxIn};
+    use bdk_wallet::bitcoin::absolute::LockTime;
+    use bdk_wallet::bitcoin::{OutPoint, Transaction, TxIn};
 
     use super::*;
 
@@ -1906,9 +1928,9 @@ mod tests {
 
     const PARENT: &str = "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b";
 
-    fn psbt_spending(outpoints: &[&str]) -> PartiallySignedTransaction {
+    fn psbt_spending(outpoints: &[&str]) -> Psbt {
         let tx = Transaction {
-            version: 2,
+            version: bdk_wallet::bitcoin::transaction::Version::TWO,
             lock_time: LockTime::ZERO,
             input: outpoints
                 .iter()
@@ -1919,15 +1941,15 @@ mod tests {
                 .collect(),
             output: vec![],
         };
-        PartiallySignedTransaction::from_unsigned_tx(tx).unwrap()
+        Psbt::from_unsigned_tx(tx).unwrap()
     }
 
-    fn held(proposal: Option<&PartiallySignedTransaction>) -> Reservations {
+    fn held(proposal: Option<&Psbt>) -> Reservations {
         let mut r = Reservations::default();
         r.coins
             .insert(format!("{PARENT}:1"), "00112233aabbccdd".into());
         if let Some(p) = proposal {
-            r.proposals.insert(p.unsigned_tx.txid());
+            r.proposals.insert(p.unsigned_tx.compute_txid());
         }
         r
     }

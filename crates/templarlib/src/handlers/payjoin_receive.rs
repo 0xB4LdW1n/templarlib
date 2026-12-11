@@ -30,10 +30,10 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Mutex, PoisonError};
 
-use bdk::bitcoin::consensus::encode::{deserialize, serialize_hex};
-use bdk::bitcoin::hashes::hex::FromHex;
-use bdk::bitcoin::psbt::PartiallySignedTransaction;
-use bdk::bitcoin::{OutPoint, Script, Transaction, TxOut, Txid};
+use bdk_wallet::bitcoin::consensus::encode::{deserialize, serialize_hex};
+use bdk_wallet::bitcoin::hashes::hex::FromHex;
+use bdk_wallet::bitcoin::psbt::Psbt;
+use bdk_wallet::bitcoin::{OutPoint, Script, Transaction, TxOut, Txid};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use templar_core::bitcoin::payjoin::{
@@ -186,7 +186,7 @@ fn original_tx(file: &ReceiveFile) -> Result<Option<Transaction>, String> {
         .map_err(|e| format!("the stored Original: {e}"))
 }
 
-fn stored_proposal(file: &ReceiveFile) -> Option<PartiallySignedTransaction> {
+fn stored_proposal(file: &ReceiveFile) -> Option<Psbt> {
     file.proposal_psbt
         .as_deref()
         .and_then(|p| WalletManager::psbt_from_base64(p).ok())
@@ -212,7 +212,7 @@ pub(crate) fn hold_coins(state: &AppState, wallet_id: &str, out: &mut Reservatio
         }
         if file.session.state == REQUEST_READY {
             if let Some(p) = stored_proposal(&file) {
-                out.allow_signing(p.unsigned_tx.txid());
+                out.allow_signing(p.unsigned_tx.compute_txid());
             }
         }
     }
@@ -298,8 +298,8 @@ fn candidates(state: &AppState, btc: &WalletManager) -> Result<Vec<(OutPoint, Tx
         .into_iter()
         .filter(|u| !u.is_spent)
         .filter(|u| confirmed.contains(&u.outpoint.txid))
-        .filter(|u| u.txout.value > DUST_THRESHOLD)
-        .filter(|u| u.txout.script_pubkey.is_v0_p2wpkh())
+        .filter(|u| u.txout.value.to_sat() > DUST_THRESHOLD)
+        .filter(|u| u.txout.script_pubkey.is_p2wpkh())
         .filter(|u| !left_out.contains(&u.outpoint.to_string()))
         .map(|u| (u.outpoint, u.txout))
         .collect())
@@ -339,10 +339,12 @@ fn fetch_keys(state: &AppState, directory: &str) -> Result<recv::DirectoryKeys, 
 }
 
 pub fn start(
-    state: &AppState,
+    state: &mut AppState,
     p: &PayjoinReceiveStartParams,
 ) -> Result<PayjoinReceiveSessionDto, String> {
-    let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
+    if state.bitcoin.is_none() {
+        return Err("Bitcoin wallet not open".into());
+    }
     require_software(state, &p.wallet_id)?;
     let amount_sats = match p.amount_sats {
         None => None,
@@ -362,6 +364,7 @@ pub fn start(
         .filter(|f| !is_settled(&f.session.state) && f.session.state != EXPIRED)
         .map(|f| f.session.address)
         .collect();
+    let btc = state.bitcoin.as_mut().ok_or("Bitcoin wallet not open")?;
     let mut address = btc
         .get_new_address()
         .map_err(|e| e.to_string())?
@@ -375,11 +378,12 @@ pub fn start(
             .to_string();
     }
 
+    let network = btc.network();
     let directory = state.endpoints().payjoin_directory().value;
     let keys = fetch_keys(state, &directory)?;
     let made = recv::new_receiver(
         &address,
-        btc.network(),
+        network,
         &directory,
         keys,
         amount_sats,
@@ -400,7 +404,11 @@ pub fn start(
             created_at: now_secs() as i64,
             expires_at: made.expires_at as i64,
             endpoint: pj::origin(&directory).unwrap_or_default(),
-            can_contribute: !candidates(state, btc)?.is_empty(),
+            can_contribute: !candidates(
+                state,
+                state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?,
+            )?
+            .is_empty(),
             original_txid: None,
             received_sats: None,
             original: None,
@@ -460,7 +468,7 @@ fn on_chain(btc: &WalletManager, file: &ReceiveFile) -> OnChain {
         let Some(tx) = details.transaction else {
             continue;
         };
-        let txid = tx.txid().to_string();
+        let txid = tx.compute_txid().to_string();
         let bare = unsigned(&tx);
         let found = if bare == original {
             (3, OnChain::Original(txid))
@@ -614,7 +622,7 @@ fn wallet_of<'a>(state: &'a AppState, file: &ReceiveFile) -> Option<&'a WalletMa
 /// coin this wallet adds.
 fn io_rows(
     btc: &WalletManager,
-    psbt: &PartiallySignedTransaction,
+    psbt: &Psbt,
     address: &str,
     own: Option<OutPoint>,
 ) -> (Vec<PayjoinIoDto>, Vec<PayjoinIoDto>) {
@@ -640,12 +648,8 @@ fn io_rows(
 
 /// The Original as a PSBT for its review: its inputs carry what they spend
 /// when the proposal says it.
-fn original_view(
-    original: &Transaction,
-    proposal: Option<&PartiallySignedTransaction>,
-) -> Result<PartiallySignedTransaction, String> {
-    let mut psbt = PartiallySignedTransaction::from_unsigned_tx(unsigned(original))
-        .map_err(|e| e.to_string())?;
+fn original_view(original: &Transaction, proposal: Option<&Psbt>) -> Result<Psbt, String> {
+    let mut psbt = Psbt::from_unsigned_tx(unsigned(original)).map_err(|e| e.to_string())?;
     if let Some(p) = proposal {
         for (i, txin) in original.input.iter().enumerate() {
             if let Some(j) = p
@@ -700,7 +704,7 @@ fn judge(state: &AppState, path: &Path, file: &mut ReceiveFile) -> Result<(), St
                 "[payjoin] receive session {id}: could not record the Original's coins ({e})"
             );
         }
-        file.session.original_txid = Some(arrived.tx.txid().to_string());
+        file.session.original_txid = Some(arrived.tx.compute_txid().to_string());
         file.session.received_sats = Some(arrived.received_sats as i64);
     }
     let address = file.session.address.clone();
@@ -1036,7 +1040,7 @@ fn sign_checked(
                     format!("coin {op} is no longer an unspent coin of this wallet"),
                 ))
             }
-            Some(u) if u.txout.value != value => {
+            Some(u) if u.txout.value.to_sat() != value => {
                 return Err(refuse(
                     file,
                     format!("coin {op} is not worth what was checked"),
@@ -1109,7 +1113,7 @@ pub fn finish(state: &AppState, p: &PayjoinIdParams) -> Result<PayjoinReceiveSes
 /// transaction made invalid. A node refusing it because another
 /// transaction spends its coins ends the session `failed`
 /// (`spent_elsewhere`), its coin released; the node's answer is returned.
-pub fn fallback(state: &AppState, p: &PayjoinIdParams) -> Result<Value, String> {
+pub fn fallback(state: &mut AppState, p: &PayjoinIdParams) -> Result<Value, String> {
     let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
     let path = session_path(state, &p.wallet_id, &p.id)?;
     busy(state, &p.id)?;
@@ -1145,8 +1149,8 @@ pub fn fallback(state: &AppState, p: &PayjoinIdParams) -> Result<Value, String> 
             ),
         ));
     };
-    let txid = original.txid().to_string();
-    match send_tx(state, btc, original) {
+    let txid = original.compute_txid().to_string();
+    match send_tx(state, original) {
         Ok(()) => {}
         Err(e) if already_broadcast(&e) => {}
         // The sender spent its coins in another transaction (it cancelled,

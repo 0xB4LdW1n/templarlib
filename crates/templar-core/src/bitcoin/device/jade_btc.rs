@@ -34,11 +34,11 @@
 
 use std::collections::BTreeMap;
 
-use bitcoin_032::bip32::{DerivationPath, Fingerprint};
-use bitcoin_032::consensus::encode::serialize;
-use bitcoin_032::hashes::{sha256, Hash};
-use bitcoin_032::psbt::Psbt;
-use bitcoin_032::{ecdsa, PublicKey, ScriptBuf};
+use bdk_wallet::bitcoin::bip32::{DerivationPath, Fingerprint};
+use bdk_wallet::bitcoin::consensus::encode::serialize;
+use bdk_wallet::bitcoin::hashes::{sha256, Hash};
+use bdk_wallet::bitcoin::psbt::Psbt;
+use bdk_wallet::bitcoin::{ecdsa, PublicKey, ScriptBuf};
 use serde_cbor::Value as Cbor;
 
 use super::{descriptor, DeviceError};
@@ -93,7 +93,7 @@ impl JadeBitcoin {
         Ok(xpub.fingerprint())
     }
 
-    fn xpub(&self, path: &[u32]) -> Result<bitcoin_032::bip32::Xpub, DeviceError> {
+    fn xpub(&self, path: &[u32]) -> Result<bdk_wallet::bitcoin::bip32::Xpub, DeviceError> {
         let params = cbor_map([
             ("network", Cbor::Text(NETWORK.into())),
             (
@@ -414,8 +414,8 @@ fn map_jade_error(method: &str, e: lwk_jade::Error) -> DeviceError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bitcoin_032::bip32::ChildNumber;
-    use bitcoin_032::{
+    use bdk_wallet::bitcoin::bip32::ChildNumber;
+    use bdk_wallet::bitcoin::{
         absolute::LockTime, transaction::Version, Amount, OutPoint, Sequence, Transaction, TxIn,
         TxOut, Witness,
     };

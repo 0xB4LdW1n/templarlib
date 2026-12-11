@@ -485,7 +485,7 @@ pub fn redact_userinfo(url: &str) -> String {
 mod tests {
     use super::*;
     use crate::test_server::{parse_config, tests_example};
-    use bdk::bitcoin::Network;
+    use bdk_wallet::bitcoin::Network;
 
     fn profile() -> TestServerProfile {
         parse_config("http://127.0.0.1:8096", tests_example(), 0).unwrap()

@@ -186,7 +186,7 @@ pub enum VaultError {
     Corrupt(String),
 }
 
-/// Bitcoin wallet errors (BDK 0.30).
+/// Bitcoin wallet errors (BDK, `bdk_wallet`).
 #[derive(Debug, Error)]
 pub enum BitcoinError {
     #[error("Invalid mnemonic: {0}")]
@@ -235,6 +235,10 @@ pub enum BitcoinError {
 
     #[error("Coin {0} is frozen. Unfreeze it on the UTXOs screen to spend it.")]
     FrozenCoin(String),
+
+    /// The wallet's file could not be written.
+    #[error("Saving the wallet failed: {0}")]
+    StoreFailed(String),
 }
 
 /// Liquid wallet errors (LWK 0.20).

@@ -6,10 +6,7 @@
 //! Used for hardware wallet users who want to monitor their wallet
 //! without connecting the device.
 
-use bdk::bitcoin::Network;
-use bdk::database::MemoryDatabase;
-use bdk::wallet::AddressIndex;
-use bdk::Wallet;
+use bdk_wallet::bitcoin::Network;
 
 use crate::error::{BitcoinError, HardwareError, TemplarError};
 
@@ -119,13 +116,8 @@ pub fn normalize_watch_only_descriptors(raw: &str) -> Result<(String, String), T
 
     // One throwaway parse catches everything BDK would otherwise reject at
     // open time (bad keys, wrong network, unsupported script types, …).
-    Wallet::new(
-        recv.as_str(),
-        Some(change.as_str()),
-        Network::Testnet,
-        MemoryDatabase::new(),
-    )
-    .map_err(|e| BitcoinError::InvalidDescriptor(format!("Invalid Bitcoin descriptor: {e}")))?;
+    super::store::check_descriptors(&recv, &change, Network::Testnet)
+        .map_err(|e| BitcoinError::InvalidDescriptor(format!("Invalid Bitcoin descriptor: {e}")))?;
 
     Ok((recv, change))
 }
@@ -138,7 +130,7 @@ fn verify_checksum(input: &str) -> Result<String, TemplarError> {
     let Some((body, sum)) = input.split_once('#') else {
         return Ok(input.to_string());
     };
-    let expected = bdk::descriptor::checksum::calc_checksum(body).map_err(|e| {
+    let expected = bdk_wallet::descriptor::calc_checksum(body).map_err(|e| {
         BitcoinError::InvalidDescriptor(format!("Cannot compute descriptor checksum: {e}"))
     })?;
     if !sum.eq_ignore_ascii_case(&expected) {
@@ -249,45 +241,6 @@ fn split_multipath(desc: &str) -> Option<(String, String)> {
     Some((recv, change))
 }
 
-/// Creates a watch-only BDK wallet from a receive descriptor.
-///
-/// The descriptor should include key origins, e.g.:
-/// `wpkh([fingerprint/84'/1'/0']tpub.../0/*)`
-///
-/// # Arguments
-/// * `data_dir` - Path to the sled database directory
-/// * `receive_descriptor` - BIP-compatible receive descriptor
-/// * `change_descriptor` - Optional change descriptor (if None, uses receive)
-///
-/// # Returns
-/// A BDK `Wallet` that can sync and display but not sign.
-pub fn create_watch_only_wallet(
-    data_dir: &std::path::Path,
-    receive_descriptor: &str,
-    change_descriptor: Option<&str>,
-) -> Result<Wallet<sled::Tree>, TemplarError> {
-    let network = Network::Testnet;
-    let db = sled::open(data_dir.join("bdk_watchonly_db"))
-        .map_err(|e| BitcoinError::InvalidDescriptor(format!("Database open failed: {e}")))?;
-    let tree = db
-        .open_tree("watchonly")
-        .map_err(|e| BitcoinError::InvalidDescriptor(format!("Database tree failed: {e}")))?;
-
-    let wallet = Wallet::new(receive_descriptor, change_descriptor, network, tree)
-        .map_err(|e| BitcoinError::InvalidDescriptor(format!("Watch-only wallet failed: {e}")))?;
-
-    Ok(wallet)
-}
-
-/// Returns the receive address (last unused — see
-/// `WalletManager::get_new_address` for why not `New`).
-pub fn get_address(wallet: &Wallet<sled::Tree>) -> Result<String, TemplarError> {
-    let addr = wallet
-        .get_address(AddressIndex::LastUnused)
-        .map_err(|e| BitcoinError::InvalidDescriptor(format!("Address failed: {e}")))?;
-    Ok(addr.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,7 +261,7 @@ mod tests {
     #[test]
     fn a_wrong_checksum_is_refused() {
         let body = format!("wpkh({TPUB}/0/*)");
-        let good = bdk::descriptor::checksum::calc_checksum(&body).unwrap();
+        let good = bdk_wallet::descriptor::calc_checksum(&body).unwrap();
         assert!(normalize_watch_only_descriptors(&format!("{body}#{good}")).is_ok());
         let bad = if good.starts_with('q') {
             "pqqqqqqq"
@@ -319,14 +272,6 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("checksum"), "got: {err}");
-    }
-
-    #[test]
-    fn create_watch_only_with_invalid_descriptor_fails() {
-        let tmpdir = std::env::temp_dir().join(format!("templar_wo_test_{}", std::process::id()));
-        let result = create_watch_only_wallet(&tmpdir, "invalid_descriptor", None);
-        assert!(result.is_err());
-        let _ = std::fs::remove_dir_all(&tmpdir);
     }
 
     #[test]
@@ -356,7 +301,7 @@ mod tests {
         let body = format!("wpkh([f0b68896/84'/1'/0']{TPUB}/<0;1>/*)");
         let input = format!(
             "{body}#{}",
-            bdk::descriptor::checksum::calc_checksum(&body).unwrap()
+            bdk_wallet::descriptor::calc_checksum(&body).unwrap()
         );
         let (recv, change) = normalize_watch_only_descriptors(&input).unwrap();
         assert_eq!(recv, format!("wpkh([f0b68896/84'/1'/0']{TPUB}/0/*)"));
@@ -368,7 +313,7 @@ mod tests {
         let body = format!("wpkh({TPUB}/0/*)");
         let input = format!(
             "{body}#{}",
-            bdk::descriptor::checksum::calc_checksum(&body).unwrap()
+            bdk_wallet::descriptor::calc_checksum(&body).unwrap()
         );
         let (recv, change) = normalize_watch_only_descriptors(&input).unwrap();
         assert_eq!(recv, format!("wpkh({TPUB}/0/*)"));

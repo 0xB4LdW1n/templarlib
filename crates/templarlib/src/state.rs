@@ -445,7 +445,7 @@ impl AppState {
     /// The test network a wallet opens on now, as wallet summaries name it:
     /// `regtest` beside a lab's regtest (Bitcoin regtest), else `testnet`.
     pub fn wallet_network_label(&self) -> &'static str {
-        if self.bitcoin_backend().network == bdk::bitcoin::Network::Regtest {
+        if self.bitcoin_backend().network == bdk_wallet::bitcoin::Network::Regtest {
             "regtest"
         } else {
             "testnet"

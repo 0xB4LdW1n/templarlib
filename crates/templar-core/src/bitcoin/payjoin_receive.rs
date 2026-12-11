@@ -31,8 +31,8 @@ use std::collections::BTreeSet;
 use std::str::FromStr;
 use std::time::Duration;
 
-use bdk::bitcoin::psbt::PartiallySignedTransaction as BdkPsbt;
-use bdk::bitcoin::{Network, OutPoint, Script, Transaction, TxOut};
+use bdk_wallet::bitcoin::psbt::Psbt as BdkPsbt;
+use bdk_wallet::bitcoin::{Network, OutPoint, Script, Transaction, TxOut};
 use payjoin::bitcoin as pjb;
 use payjoin::persist::OptionalTransitionOutcome;
 use payjoin::receive::v2::{
@@ -422,29 +422,20 @@ pub struct CheckReport {
 }
 
 fn to_bdk_tx(tx: &pjb::Transaction) -> Result<Transaction, String> {
-    bdk::bitcoin::consensus::deserialize(&pjb::consensus::serialize(tx)).map_err(bounded)
+    Ok(tx.clone())
 }
 
 fn bdk_outpoint(op: &pjb::OutPoint) -> OutPoint {
-    OutPoint::new(
-        bdk::bitcoin::Txid::from_str(&op.txid.to_string()).expect("a txid reads back"),
-        op.vout,
-    )
+    *op
 }
 
 fn pj_outpoint(op: &OutPoint) -> pjb::OutPoint {
-    pjb::OutPoint {
-        txid: pjb::Txid::from_str(&op.txid.to_string()).expect("a txid reads back"),
-        vout: op.vout,
-    }
+    *op
 }
 
 /// The crate's input pair for a P2WPKH coin of this wallet.
 fn input_pair(outpoint: &OutPoint, txout: &TxOut) -> Option<InputPair> {
-    let txout = pjb::TxOut {
-        value: pjb::Amount::from_sat(txout.value),
-        script_pubkey: pjb::ScriptBuf::from_bytes(txout.script_pubkey.to_bytes()),
-    };
+    let txout = txout.clone();
     if !txout.script_pubkey.is_p2wpkh() {
         return None;
     }
@@ -491,7 +482,7 @@ pub fn check_original(log: &mut ReceiveLog, wallet: &WalletView<'_>) -> CheckRep
             .output
             .iter()
             .filter(|o| (wallet.is_mine)(&o.script_pubkey))
-            .map(|o| o.value)
+            .map(|o| o.value.to_sat())
             .sum();
         ArrivedOriginal { tx, received_sats }
     });
@@ -543,7 +534,7 @@ fn build_proposal(
     let candidates: Vec<(InputPair, OutPoint, u64)> = wallet
         .candidates
         .iter()
-        .filter_map(|(op, out)| input_pair(op, out).map(|p| (p, *op, out.value)))
+        .filter_map(|(op, out)| input_pair(op, out).map(|p| (p, *op, out.value.to_sat())))
         .collect();
     let failed = |what: &str, e: &dyn std::fmt::Display| {
         (REASON_PROPOSAL_FAILED, format!("{what}: {}", bounded(e)))
@@ -637,7 +628,7 @@ fn original_fee(committed: &pjb::Psbt, original: &Transaction) -> Result<u64, St
             .ok_or_else(|| format!("input {op} does not say what it spends"))?;
         spent = spent.checked_add(value).ok_or("the inputs overflow")?;
     }
-    let paid: u64 = original.output.iter().map(|o| o.value).sum();
+    let paid: u64 = original.output.iter().map(|o| o.value.to_sat()).sum();
     spent
         .checked_sub(paid)
         .ok_or_else(|| "the Original pays out more than it spends".to_string())
@@ -688,14 +679,14 @@ pub fn proposal_facts(
         .output
         .iter()
         .filter(|o| is_mine(&o.script_pubkey))
-        .map(|o| o.value)
+        .map(|o| o.value.to_sat())
         .sum();
     let paid_to_us: u64 = proposal
         .unsigned_tx
         .output
         .iter()
         .filter(|o| is_mine(&o.script_pubkey))
-        .map(|o| o.value)
+        .map(|o| o.value.to_sat())
         .sum();
     let coin = contributed.map_or(0, |(_, v)| v);
     let rate = fee_rate(original_fee, original);
@@ -741,7 +732,12 @@ pub fn proposal_facts(
             .checked_add(value)
             .ok_or_else(|| fail("the inputs overflow".into()))?;
     }
-    let out: u64 = proposal.unsigned_tx.output.iter().map(|o| o.value).sum();
+    let out: u64 = proposal
+        .unsigned_tx
+        .output
+        .iter()
+        .map(|o| o.value.to_sat())
+        .sum();
     let fee_sats = spent
         .checked_sub(out)
         .ok_or_else(|| fail("the proposal pays out more than it spends".into()))?;
@@ -835,12 +831,15 @@ mod tests {
     fn a_p2wpkh_input_weighs_what_the_crate_counts() {
         // The crate's own prediction for the input it is given.
         let out = TxOut {
-            value: 50_000,
-            script_pubkey: bdk::bitcoin::ScriptBuf::from_bytes(
+            value: bdk_wallet::bitcoin::Amount::from_sat(50_000),
+            script_pubkey: bdk_wallet::bitcoin::ScriptBuf::from_bytes(
                 [&[0x00, 0x14][..], &[7u8; 20][..]].concat(),
             ),
         };
-        let op = OutPoint::new(bdk::bitcoin::Txid::from_str(&"cd".repeat(32)).unwrap(), 1);
+        let op = OutPoint::new(
+            bdk_wallet::bitcoin::Txid::from_str(&"cd".repeat(32)).unwrap(),
+            1,
+        );
         let pair = input_pair(&op, &out).expect("p2wpkh");
         let weight = serde_json::to_value(&pair).unwrap()["expected_weight"]
             .as_u64()
@@ -848,8 +847,8 @@ mod tests {
         assert_eq!(weight, P2WPKH_INPUT_WEIGHT_WU);
         // Other script types are not offered.
         let wsh = TxOut {
-            value: 50_000,
-            script_pubkey: bdk::bitcoin::ScriptBuf::from_bytes(
+            value: bdk_wallet::bitcoin::Amount::from_sat(50_000),
+            script_pubkey: bdk_wallet::bitcoin::ScriptBuf::from_bytes(
                 [&[0x00, 0x20][..], &[7u8; 32][..]].concat(),
             ),
         };
@@ -858,8 +857,8 @@ mod tests {
 
     // ── The value check ──────────────────────────────────────────────────
 
-    use bdk::bitcoin::absolute::LockTime;
-    use bdk::bitcoin::{ScriptBuf, Sequence, TxIn, Witness};
+    use bdk_wallet::bitcoin::absolute::LockTime;
+    use bdk_wallet::bitcoin::{Amount, ScriptBuf, Sequence, TxIn, Witness};
 
     fn script(byte: u8) -> ScriptBuf {
         ScriptBuf::from_bytes([&[0x00, 0x14][..], &[byte; 20][..]].concat())
@@ -867,7 +866,7 @@ mod tests {
 
     fn outpoint(byte: u8, vout: u32) -> OutPoint {
         OutPoint::new(
-            bdk::bitcoin::Txid::from_str(&format!("{byte:02x}").repeat(32)).unwrap(),
+            bdk_wallet::bitcoin::Txid::from_str(&format!("{byte:02x}").repeat(32)).unwrap(),
             vout,
         )
     }
@@ -916,16 +915,16 @@ mod tests {
         /// The sender's Original: one coin, the payment and its change.
         fn original(self) -> Transaction {
             Transaction {
-                version: 2,
+                version: bdk_wallet::bitcoin::transaction::Version::TWO,
                 lock_time: LockTime::ZERO,
                 input: vec![txin(outpoint(1, 0), true)],
                 output: vec![
                     TxOut {
-                        value: self.paid,
+                        value: Amount::from_sat(self.paid),
                         script_pubkey: script(OURS),
                     },
                     TxOut {
-                        value: self.sender_coin - self.paid - self.fee,
+                        value: Amount::from_sat(self.sender_coin - self.paid - self.fee),
                         script_pubkey: script(0xbb),
                     },
                 ],
@@ -951,12 +950,12 @@ mod tests {
                 input.push(txin(outpoint(7, 0), false));
             }
             let tx = Transaction {
-                version: 2,
+                version: bdk_wallet::bitcoin::transaction::Version::TWO,
                 lock_time: LockTime::ZERO,
                 input,
                 output: vec![
                     TxOut {
-                        value: to_us,
+                        value: Amount::from_sat(to_us),
                         script_pubkey: script(OURS),
                     },
                     o.output[1].clone(),
@@ -966,7 +965,7 @@ mod tests {
             let values = [self.sender_coin, self.coin, 10_000];
             for (i, value) in values.iter().take(psbt.inputs.len()).enumerate() {
                 psbt.inputs[i].witness_utxo = Some(TxOut {
-                    value: *value,
+                    value: Amount::from_sat(*value),
                     script_pubkey: script(if i == 1 { OURS } else { 0xcc }),
                 });
             }
@@ -1049,7 +1048,7 @@ mod tests {
         let none = proposal_facts(&same, &original(), None, &is_mine).unwrap();
         assert_eq!(none.receive_sats, PAID);
         assert_eq!(none.fee_contribution_sats, 0);
-        same.unsigned_tx.output[0].value = PAID - 1;
+        same.unsigned_tx.output[0].value = Amount::from_sat(PAID - 1);
         assert!(proposal_facts(&same, &original(), None, &is_mine).is_err());
     }
 

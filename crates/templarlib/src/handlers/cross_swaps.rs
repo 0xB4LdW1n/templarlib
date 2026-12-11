@@ -12,8 +12,8 @@ use std::fs;
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use bdk::bitcoin::consensus::encode::serialize as serialize_bitcoin;
-use bdk::bitcoin::{Address as BitcoinAddress, Network as BitcoinNetwork};
+use bdk_wallet::bitcoin::consensus::encode::serialize as serialize_bitcoin;
+use bdk_wallet::bitcoin::{Address as BitcoinAddress, Network as BitcoinNetwork};
 use serde::{Deserialize, Serialize};
 
 use templar_core::registry::WalletProfile;
@@ -342,7 +342,7 @@ fn accepted_terms(
     if maker && terms.taker_pubkey.is_none() {
         if let (Some(key), Some(timeout)) = (&row.state.taker_claim_pubkey, row.state.taker_timeout)
         {
-            bdk::bitcoin::secp256k1::PublicKey::from_str(key)
+            bdk_wallet::bitcoin::secp256k1::PublicKey::from_str(key)
                 .map_err(|_| "The taker's key is not a public key".to_string())?;
             if timeout.saturating_add(TIMEOUT_GAP_SECS) > terms.maker_timeout
                 || timeout <= now_secs()
@@ -553,7 +553,7 @@ pub fn join(state: &AppState, p: IdParams) -> Result<MyAtomicSwap, String> {
     if row.state.maker_timeout <= now + TAKER_TIMEOUT_SECS + TIMEOUT_GAP_SECS {
         return Err("Maker refund window is too short; create a fresh offer".into());
     }
-    bdk::bitcoin::secp256k1::PublicKey::from_str(&row.state.maker_refund_pubkey)
+    bdk_wallet::bitcoin::secp256k1::PublicKey::from_str(&row.state.maker_refund_pubkey)
         .map_err(|_| "The maker's key is not a public key".to_string())?;
     // What the user accepts by joining: the offer as shown, with this
     // wallet's key and timeout. From here on these terms are the swap.
@@ -823,7 +823,7 @@ fn leg_of(state: &AppState, chain: &str, asset_id: &str, amount: u64) -> Leg {
 /// chain; the taker first checks the maker's funding on chain, then pays
 /// its contract on the wanted chain. Both contracts are rebuilt from the
 /// accepted terms; the coordinator's addresses are only compared.
-pub fn fund(state: &AppState, p: IdParams) -> Result<MyAtomicSwap, String> {
+pub fn fund(state: &mut AppState, p: IdParams) -> Result<MyAtomicSwap, String> {
     require_testnet_software(state, &p.wallet_id)?;
     let mut local = owned(state, &p.wallet_id, p.offer_id)?;
     let mut row = fetch(state, p.offer_id)?;
@@ -892,7 +892,7 @@ pub fn fund(state: &AppState, p: IdParams) -> Result<MyAtomicSwap, String> {
 /// Claims the counterparty's contract with the preimage: the maker its
 /// own (derived from its seed), the taker the one the maker revealed,
 /// checked against the accepted hash.
-pub fn claim(state: &AppState, p: IdParams) -> Result<MyAtomicSwap, String> {
+pub fn claim(state: &mut AppState, p: IdParams) -> Result<MyAtomicSwap, String> {
     require_testnet_software(state, &p.wallet_id)?;
     let mut local = owned(state, &p.wallet_id, p.offer_id)?;
     let mut row = fetch(state, p.offer_id)?;
@@ -978,7 +978,7 @@ pub fn claim(state: &AppState, p: IdParams) -> Result<MyAtomicSwap, String> {
 
 /// Takes this wallet's own contract back after its timeout (from the
 /// accepted terms, not the coordinator's).
-pub fn refund(state: &AppState, p: IdParams) -> Result<MyAtomicSwap, String> {
+pub fn refund(state: &mut AppState, p: IdParams) -> Result<MyAtomicSwap, String> {
     require_testnet_software(state, &p.wallet_id)?;
     let mut local = owned(state, &p.wallet_id, p.offer_id)?;
     let mut row = fetch(state, p.offer_id)?;
@@ -1123,21 +1123,21 @@ struct Funded {
 }
 
 fn fund_contract(
-    state: &AppState,
+    state: &mut AppState,
     chain: &str,
     asset: &str,
     amount: u64,
     address: &str,
 ) -> Result<Funded, String> {
     if chain == "bitcoin" {
-        let wallet = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
+        let wallet = state.bitcoin.as_mut().ok_or("Bitcoin wallet not open")?;
         let mut psbt = wallet
             .create_tx(address, amount, DEFAULT_BTC_FEE_RATE, None, None)
             .map_err(|e| e.to_string())?;
         if !wallet.sign(&mut psbt).map_err(|e| e.to_string())? {
             return Err("Bitcoin funding PSBT did not finalize".into());
         }
-        let tx = psbt.extract_tx();
+        let tx = psbt.extract_tx_unchecked_fee_rate();
         let target = BitcoinAddress::from_str(address)
             .map_err(|e| e.to_string())?
             .require_network(BitcoinNetwork::Testnet)
@@ -1146,7 +1146,7 @@ fn fund_contract(
         let vout = tx
             .output
             .iter()
-            .position(|o| o.value == amount && o.script_pubkey == target)
+            .position(|o| o.value.to_sat() == amount && o.script_pubkey == target)
             .ok_or("Bitcoin funding output missing from signed transaction")?
             as u32;
         let tx_hex = hex::encode(serialize_bitcoin(&tx));
@@ -1198,7 +1198,7 @@ fn verify_funding(
             .fetch_transaction(&parsed)
             .map_err(|e| e.to_string())?
             .ok_or("Maker Bitcoin funding transaction is not visible on Electrum yet")?;
-        if tx.txid().to_string() != txid {
+        if tx.compute_txid().to_string() != txid {
             return Err("Bitcoin funding txid mismatch".into());
         }
         let target = BitcoinAddress::from_str(address)
@@ -1210,7 +1210,7 @@ fn verify_funding(
             .output
             .get(vout as usize)
             .ok_or("Bitcoin funding vout missing")?;
-        if output.value != amount || output.script_pubkey != target {
+        if output.value.to_sat() != amount || output.script_pubkey != target {
             return Err("Bitcoin funding output does not match the signed swap terms".into());
         }
     } else {
@@ -1253,20 +1253,20 @@ struct SpendSpec<'a> {
     key: [u8; 32],
 }
 
-fn spend_contract(state: &AppState, s: SpendSpec<'_>) -> Result<String, String> {
+fn spend_contract(state: &mut AppState, s: SpendSpec<'_>) -> Result<String, String> {
     let rebuilt = templar_core::htlc_script(&s.terms).map_err(|e| e.to_string())?;
     if hex::encode(rebuilt.as_bytes()) != s.script_hex {
         return Err("HTLC script does not match swap state".into());
     }
     if s.chain == "bitcoin" {
-        let wallet = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
+        let wallet = state.bitcoin.as_mut().ok_or("Bitcoin wallet not open")?;
         let destination = wallet
             .get_fresh_address()
             .map_err(|e| e.to_string())?
             .address
             .to_string();
-        let secret =
-            bdk::bitcoin::secp256k1::SecretKey::from_slice(&s.key).map_err(|e| e.to_string())?;
+        let secret = bdk_wallet::bitcoin::secp256k1::SecretKey::from_slice(&s.key)
+            .map_err(|e| e.to_string())?;
         let tx = spend_bitcoin_htlc(
             &BitcoinSpendRequest {
                 funding_txid: s.funding_txid.into(),
@@ -1546,14 +1546,14 @@ fn next_index(store: &AtomicStore, wallet_id: &str) -> u32 {
         .map_or(0, |i| i.saturating_add(1))
 }
 fn deterministic_preimage(key: &[u8; 32]) -> [u8; 32] {
-    use bdk::bitcoin::hashes::{sha256, Hash, HashEngine};
+    use bdk_wallet::bitcoin::hashes::{sha256, Hash, HashEngine};
     let mut e = sha256::Hash::engine();
     e.input(b"Templar atomic swap preimage v1");
     e.input(key);
     sha256::Hash::from_engine(e).to_byte_array()
 }
 fn sha256_hex(data: &[u8]) -> String {
-    use bdk::bitcoin::hashes::{sha256, Hash};
+    use bdk_wallet::bitcoin::hashes::{sha256, Hash};
     sha256::Hash::hash(data).to_string()
 }
 fn now_secs() -> u64 {
@@ -1599,7 +1599,7 @@ mod tests {
 
     /// A public key for test terms (any valid point).
     fn pubkey(seed: u8) -> String {
-        let secret = bdk::bitcoin::secp256k1::SecretKey::from_slice(&[seed; 32]).unwrap();
+        let secret = bdk_wallet::bitcoin::secp256k1::SecretKey::from_slice(&[seed; 32]).unwrap();
         swap_public_key(&secret).to_string()
     }
 

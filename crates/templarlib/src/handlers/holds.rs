@@ -12,8 +12,8 @@
 
 use std::collections::BTreeSet;
 
-use bdk::bitcoin::psbt::PartiallySignedTransaction;
-use bdk::bitcoin::Txid;
+use bdk_wallet::bitcoin::psbt::Psbt;
+use bdk_wallet::bitcoin::Txid;
 use templar_core::bitcoin::wallet::refuse_frozen_inputs;
 use templar_core::{BitcoinError, CoinChain, TemplarError};
 
@@ -84,11 +84,7 @@ impl BtcHolds {
     /// Refuses a PSBT built elsewhere that spends a frozen or a reserved
     /// coin. `signing`: the PSBT is about to be signed, not broadcast, so a
     /// payjoin proposal waiting for this wallet's signatures passes.
-    pub(crate) fn refuse_psbt(
-        &self,
-        psbt: &PartiallySignedTransaction,
-        _signing: bool,
-    ) -> Result<(), String> {
+    pub(crate) fn refuse_psbt(&self, psbt: &Psbt, _signing: bool) -> Result<(), String> {
         refuse_frozen_inputs(psbt, &self.frozen).map_err(|e| e.to_string())?;
         #[cfg(feature = "payjoin")]
         self.reserved.refuse_psbt(psbt, _signing)?;
@@ -98,7 +94,7 @@ impl BtcHolds {
     /// Refuses a signed PSBT about to be broadcast that spends a reserved
     /// coin: a session's own transactions go out through `payjoin_finish`
     /// and `payjoin_fallback`, which keep its state.
-    pub(crate) fn refuse_reserved(&self, _psbt: &PartiallySignedTransaction) -> Result<(), String> {
+    pub(crate) fn refuse_reserved(&self, _psbt: &Psbt) -> Result<(), String> {
         #[cfg(feature = "payjoin")]
         self.reserved.refuse_psbt(_psbt, false)?;
         Ok(())

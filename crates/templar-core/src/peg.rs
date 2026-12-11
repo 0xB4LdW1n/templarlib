@@ -824,7 +824,7 @@ mod tests {
 
     #[test]
     fn the_chain_view_refuses_a_server_on_another_chain() {
-        use bdk::bitcoin::Network;
+        use bdk_wallet::bitcoin::Network;
         let testnet_server = crate::bitcoin::wallet::mock_electrum(Network::Testnet);
         let err = BitcoinChainView::connect(&crate::BitcoinBackend::regtest(&testnet_server))
             .err()

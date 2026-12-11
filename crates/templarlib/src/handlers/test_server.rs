@@ -120,7 +120,7 @@ pub fn faucet_terms(state: &AppState) -> Result<(String, Vec<FaucetAsset>), Stri
 /// fresh receive address of the wallet on the asset's chain. Only the
 /// address, the network and the asset are sent; nothing is signed.
 pub fn faucet(
-    state: &AppState,
+    state: &mut AppState,
     (url, assets): (String, Vec<FaucetAsset>),
     asset: &str,
 ) -> Result<FaucetPaymentDto, String> {
@@ -144,14 +144,14 @@ pub fn faucet(
             ))
         })?;
     let address = if entry.network == FAUCET_BITCOIN_REGTEST {
-        if state.bitcoin_backend().network != bdk::bitcoin::Network::Regtest {
+        if state.bitcoin_backend().network != bdk_wallet::bitcoin::Network::Regtest {
             return Err(unavailable(
                 "the wallet's Bitcoin side is not the lab's Bitcoin regtest.".into(),
             ));
         }
         let btc = state
             .bitcoin
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| unavailable("this wallet has no Bitcoin side.".into()))?;
         btc.get_fresh_address()
             .map_err(|e| e.to_string())?

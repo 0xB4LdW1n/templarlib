@@ -20,8 +20,8 @@
 
 use std::str::FromStr;
 
-use bitcoin_032::bip32::{DerivationPath, Fingerprint, Xpub};
-use bitcoin_032::psbt::Psbt;
+use bdk_wallet::bitcoin::bip32::{DerivationPath, Fingerprint, Xpub};
+use bdk_wallet::bitcoin::psbt::Psbt;
 use ledger_bitcoin_client::wallet::{AddressType, Version};
 use ledger_bitcoin_client::{BitcoinClient, PartialSignature, SignPsbtYieldedObject, WalletPolicy};
 

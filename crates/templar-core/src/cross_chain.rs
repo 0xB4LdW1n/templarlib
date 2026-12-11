@@ -13,18 +13,19 @@
 
 use std::str::FromStr;
 
-use bdk::bitcoin::bip32::{ChildNumber, DerivationPath, ExtendedPrivKey};
-use bdk::bitcoin::{
+use bdk_wallet::bitcoin::bip32::{ChildNumber, DerivationPath, Xpriv};
+use bdk_wallet::bitcoin::{
     absolute, consensus,
     hashes::{sha256, Hash},
     opcodes::all::*,
     script::{Builder, PushBytesBuf},
     secp256k1::{Message, PublicKey, Secp256k1, SecretKey},
     sighash::{EcdsaSighashType, SighashCache},
-    Address, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
+    transaction, Address, Amount, Network, NetworkKind, OutPoint, ScriptBuf, Sequence, Transaction,
+    TxIn, TxOut, Witness,
 };
-use bdk::keys::bip39::Mnemonic;
-use bdk::keys::{DerivableKey, ExtendedKey};
+use bdk_wallet::keys::bip39::Mnemonic;
+use bdk_wallet::keys::{DerivableKey, ExtendedKey};
 use getrandom::getrandom;
 use serde::{Deserialize, Serialize};
 
@@ -95,7 +96,7 @@ pub fn derive_swap_secret_key(
         .into_extended_key()
         .map_err(|e| BitcoinError::InvalidMnemonic(format!("ExtendedKey: {e}")))?;
     let root = xkey
-        .into_xprv(Network::Testnet)
+        .into_xprv(NetworkKind::Test)
         .ok_or_else(|| BitcoinError::InvalidMnemonic("Cannot derive swap root".into()))?;
     let path = DerivationPath::from(vec![
         ChildNumber::from_hardened_idx(KEY_PURPOSE).expect("constant"),
@@ -105,7 +106,7 @@ pub fn derive_swap_secret_key(
         ChildNumber::from_normal_idx(index)
             .map_err(|e| BitcoinError::InvalidMnemonic(format!("swap index: {e}")))?,
     ]);
-    let child = ExtendedPrivKey::derive_priv(&root, &Secp256k1::new(), &path)
+    let child = Xpriv::derive_priv(&root, &Secp256k1::new(), &path)
         .map_err(|e| BitcoinError::InvalidMnemonic(format!("swap key derivation: {e}")))?;
     Ok(child.private_key)
 }
@@ -206,7 +207,7 @@ pub fn spend_bitcoin_htlc(
         absolute::LockTime::from_consensus(request.terms.timeout as u32)
     };
     let mut tx = Transaction {
-        version: 2,
+        version: transaction::Version::TWO,
         lock_time,
         input: vec![TxIn {
             previous_output: OutPoint {
@@ -218,15 +219,19 @@ pub fn spend_bitcoin_htlc(
             witness: Witness::new(),
         }],
         output: vec![TxOut {
-            value: request.amount_sats - request.fee_sats,
+            value: Amount::from_sat(request.amount_sats - request.fee_sats),
             script_pubkey: destination.script_pubkey(),
         }],
     };
     let sighash = SighashCache::new(&tx)
-        .segwit_signature_hash(0, &script, request.amount_sats, EcdsaSighashType::All)
+        .p2wsh_signature_hash(
+            0,
+            &script,
+            Amount::from_sat(request.amount_sats),
+            EcdsaSighashType::All,
+        )
         .map_err(|e| BitcoinError::SigningFailed(format!("HTLC sighash: {e}")))?;
-    let msg = Message::from_slice(sighash.as_ref())
-        .map_err(|e| BitcoinError::SigningFailed(format!("HTLC message: {e}")))?;
+    let msg = Message::from_digest(sighash.to_byte_array());
     let mut sig = Secp256k1::new()
         .sign_ecdsa(&msg, key)
         .serialize_der()
@@ -298,10 +303,9 @@ mod tests {
         let terms = terms();
         let key = derive_swap_secret_key(MNEMONIC, 1, 7).unwrap();
         let destination = Address::p2wpkh(
-            &bdk::bitcoin::PublicKey::new(swap_public_key(&key)),
+            &bdk_wallet::bitcoin::CompressedPublicKey(swap_public_key(&key)),
             Network::Testnet,
         )
-        .unwrap()
         .to_string();
         let base = BitcoinSpendRequest {
             funding_txid: "11".repeat(32),

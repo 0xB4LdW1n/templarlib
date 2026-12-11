@@ -1,8 +1,6 @@
 //! Multisig setup: collects cosigner xpubs and builds descriptors.
 
-use bdk::bitcoin::Network;
-use bdk::database::MemoryDatabase;
-use bdk::Wallet;
+use bdk_wallet::bitcoin::Network;
 
 use crate::error::{BitcoinError, TemplarError};
 
@@ -274,11 +272,10 @@ pub fn normalize_cosigner_key(
 /// Rejects an extended key whose recorded depth or child number does not
 /// match the origin path it is pasted with.
 fn check_key_matches_origin(key: &str, steps: &[&str], fp: &str) -> Result<(), String> {
-    use bdk::bitcoin::bip32::ExtendedPubKey;
+    use bdk_wallet::bitcoin::bip32::Xpub;
     use std::str::FromStr;
 
-    let xpub = ExtendedPubKey::from_str(key)
-        .map_err(|e| format!("Not a valid extended public key: {e}"))?;
+    let xpub = Xpub::from_str(key).map_err(|e| format!("Not a valid extended public key: {e}"))?;
     let path = steps.join("/");
     if xpub.depth as usize != steps.len() {
         return Err(format!(
@@ -313,8 +310,8 @@ fn check_key_matches_origin(key: &str, steps: &[&str], fp: &str) -> Result<(), S
 }
 
 /// `2'`, `2h`, `2H` or `2` → a BIP-32 child number.
-fn parse_child_number(step: &str) -> Option<bdk::bitcoin::bip32::ChildNumber> {
-    use bdk::bitcoin::bip32::ChildNumber;
+fn parse_child_number(step: &str) -> Option<bdk_wallet::bitcoin::bip32::ChildNumber> {
+    use bdk_wallet::bitcoin::bip32::ChildNumber;
     let (digits, hardened) = match step.strip_suffix(['\'', 'h', 'H']) {
         Some(d) => (d, true),
         None => (step, false),
@@ -333,11 +330,9 @@ fn parse_child_number(step: &str) -> Option<bdk::bitcoin::bip32::ChildNumber> {
 /// a bad key at the next open — leaving a registry entry that could never be
 /// opened again. Call this before anything is written.
 pub fn validate_descriptor_pair(recv: &str, change: &str) -> Result<(), TemplarError> {
-    Wallet::new(recv, Some(change), Network::Testnet, MemoryDatabase::new())
-        .map(|_| ())
-        .map_err(|e| {
-            BitcoinError::InvalidDescriptor(format!("Multisig descriptor rejected: {e}")).into()
-        })
+    super::store::check_descriptors(recv, change, Network::Testnet).map_err(|e| {
+        BitcoinError::InvalidDescriptor(format!("Multisig descriptor rejected: {e}")).into()
+    })
 }
 
 #[cfg(test)]
@@ -351,13 +346,13 @@ mod tests {
     /// origin is true. `TPUB` sits at depth 3 with child 0' — a BIP84/87
     /// account key.
     fn tpub48() -> String {
-        use bdk::bitcoin::bip32::{DerivationPath, ExtendedPrivKey, ExtendedPubKey};
-        use bdk::bitcoin::secp256k1::Secp256k1;
+        use bdk_wallet::bitcoin::bip32::{DerivationPath, Xpriv, Xpub};
+        use bdk_wallet::bitcoin::secp256k1::Secp256k1;
         use std::str::FromStr;
         let secp = Secp256k1::new();
-        let master = ExtendedPrivKey::new_master(Network::Testnet, &[7u8; 32]).unwrap();
+        let master = Xpriv::new_master(Network::Testnet, &[7u8; 32]).unwrap();
         let path = DerivationPath::from_str("m/48'/1'/0'/2'").unwrap();
-        ExtendedPubKey::from_priv(&secp, &master.derive_priv(&secp, &path).unwrap()).to_string()
+        Xpub::from_priv(&secp, &master.derive_priv(&secp, &path).unwrap()).to_string()
     }
 
     fn canonical() -> String {

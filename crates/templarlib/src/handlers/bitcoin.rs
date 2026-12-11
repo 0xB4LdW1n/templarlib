@@ -39,7 +39,7 @@ pub fn get_dashboard(state: &AppState, wallet_id: &str) -> Result<DashboardDto, 
     if !is_liquid_only {
         let btc_asset = if let Some(mgr) = &state.bitcoin {
             let bal = mgr.get_balance().map_err(|e| e.to_string())?;
-            let total = bal.confirmed + bal.untrusted_pending + bal.trusted_pending;
+            let total = (bal.confirmed + bal.untrusted_pending + bal.trusted_pending).to_sat();
             balance_sats = total as i64;
             AssetBalanceDto {
                 asset_id: "BTC".to_string(),
@@ -381,7 +381,7 @@ pub fn generate_receive_address(
             })
         }
         _ => {
-            let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
+            let btc = state.bitcoin.as_mut().ok_or("Bitcoin wallet not open")?;
             let info = if fresh {
                 btc.get_fresh_address().map_err(|e| e.to_string())?
             } else {
@@ -569,19 +569,19 @@ fn fee_bump_signer_capability(state: &AppState) -> (bool, Option<String>) {
 }
 
 pub fn preview_fee_bump(
-    state: &AppState,
+    state: &mut AppState,
     txid: &str,
     action: &str,
     method: &str,
     fee_rate: f32,
 ) -> Result<FeeBumpPreviewDto, String> {
-    let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
     let txid = BitcoinTxid::from_str(txid).map_err(|e| format!("Invalid transaction id: {e}"))?;
     let is_payjoin = completed_payjoins(state).contains(&txid.to_string());
+    let holds = BtcHolds::of(state);
+    let btc = state.bitcoin.as_mut().ok_or("Bitcoin wallet not open")?;
     if is_payjoin && (action == "cancel" || (action == "speed_up" && method == "rbf")) {
         return Err(PAYJOIN_ONLY_CPFP.into());
     }
-    let holds = BtcHolds::of(state);
     let frozen = holds.left_out();
     let mut caps = btc
         .fee_bump_capabilities(txid, &frozen)
@@ -728,7 +728,7 @@ pub fn list_utxos(state: &AppState, chain: &str) -> Result<Vec<UtxoDto>, String>
             Ok(utxos
                 .into_iter()
                 .map(|u| {
-                    let amount = u.txout.value;
+                    let amount = u.txout.value.to_sat();
                     let txid = u.outpoint.txid.to_string();
                     let outpoint = format!("{txid}:{}", u.outpoint.vout);
                     let reserved = holds.is_reserved(&outpoint);
@@ -893,7 +893,7 @@ pub fn get_wallet_info(state: &AppState, wallet_id: &str) -> Result<WalletInfoDt
         id: entry.id.clone(),
         name: entry.name.clone(),
         // The Bitcoin network the wallet runs on now (keys are the same).
-        network: if state.bitcoin_backend().network == bdk::bitcoin::Network::Regtest {
+        network: if state.bitcoin_backend().network == bdk_wallet::bitcoin::Network::Regtest {
             "Regtest"
         } else {
             "Testnet"
@@ -989,14 +989,14 @@ pub(crate) fn io_to_dto(io: templar_core::TxPreviewIo) -> TxIoDto {
 /// take (`payjoin_fee_allowance_sats`); ignored without the `payjoin`
 /// feature, and never a reason to fail.
 pub fn preview_send(
-    state: &AppState,
+    state: &mut AppState,
     outputs: &BtcOutputs,
     fee_rate: f32,
     utxos: Option<Vec<String>>,
     payjoin_uri: Option<&str>,
 ) -> Result<TxPreviewDto, String> {
-    let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
     let holds = BtcHolds::of(state);
+    let btc = state.bitcoin.as_mut().ok_or("Bitcoin wallet not open")?;
     holds.refuse_picked(utxos.as_deref())?;
     let psbt = btc
         .create_tx_multi(outputs, fee_rate, None, utxos, &holds.left_out())
@@ -1006,9 +1006,14 @@ pub fn preview_send(
     let in_sum: u64 = psbt
         .inputs
         .iter()
-        .filter_map(|i| i.witness_utxo.as_ref().map(|u| u.value))
+        .filter_map(|i| i.witness_utxo.as_ref().map(|u| u.value.to_sat()))
         .sum();
-    let out_sum: u64 = psbt.unsigned_tx.output.iter().map(|o| o.value).sum();
+    let out_sum: u64 = psbt
+        .unsigned_tx
+        .output
+        .iter()
+        .map(|o| o.value.to_sat())
+        .sum();
     let fee_sats = in_sum.saturating_sub(out_sum);
     // BDK targeted `fee_rate` on the estimated signed weight, so fee/rate
     // recovers that vsize estimate without hand-rolling witness sizes.
@@ -1060,13 +1065,13 @@ pub fn preview_send(
 /// raw. Instead the partially-signed PSBT comes back as a JSON object
 /// `{"partial_psbt", "sigs_have", "sigs_needed"}` for the UI to export.
 pub fn send_bitcoin(
-    state: &AppState,
+    state: &mut AppState,
     outputs: &BtcOutputs,
     fee_rate: f32,
     utxos: Option<Vec<String>>,
 ) -> Result<serde_json::Value, String> {
-    let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
     let holds = BtcHolds::of(state);
+    let btc = state.bitcoin.as_mut().ok_or("Bitcoin wallet not open")?;
     holds.refuse_picked(utxos.as_deref())?;
     let mut psbt = btc
         .create_tx_multi(outputs, fee_rate, None, utxos, &holds.left_out())
@@ -1081,7 +1086,7 @@ pub fn send_bitcoin(
             "sigs_needed": info.sigs_required,
         }));
     }
-    let tx = psbt.extract_tx();
+    let tx = psbt.extract_tx_unchecked_fee_rate();
     let txid = btc.broadcast(tx).map_err(|e| e.to_string())?;
     Ok(serde_json::Value::String(txid.to_string()))
 }
@@ -1095,7 +1100,7 @@ pub fn send_bitcoin(
 /// before it reaches the network. [`consolidate_utxos`] remains the one-shot
 /// form.
 pub fn build_consolidation_psbt(
-    state: &AppState,
+    state: &mut AppState,
     outpoints: &[String],
     chain: &str,
     fee_rate: f32,
@@ -1103,8 +1108,8 @@ pub fn build_consolidation_psbt(
     if chain.eq_ignore_ascii_case("liquid") {
         return Err("Liquid consolidation is not supported yet".into());
     }
-    let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
     let holds = BtcHolds::of(state);
+    let btc = state.bitcoin.as_mut().ok_or("Bitcoin wallet not open")?;
     holds.refuse_picked(Some(outpoints))?;
     let dest = btc.get_new_address().map_err(|e| e.to_string())?;
     let psbt = btc
@@ -1122,7 +1127,7 @@ pub fn build_consolidation_psbt(
 /// address of this wallet. Drains the selected UTXOs (minus fee), signs with the
 /// software key, and broadcasts. Returns the txid.
 pub fn consolidate_utxos(
-    state: &AppState,
+    state: &mut AppState,
     outpoints: &[String],
     chain: &str,
     fee_rate: f32,
@@ -1131,9 +1136,9 @@ pub fn consolidate_utxos(
         return Err("Liquid consolidation is not supported yet".into());
     }
 
-    let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
-
     let holds = BtcHolds::of(state);
+
+    let btc = state.bitcoin.as_mut().ok_or("Bitcoin wallet not open")?;
     holds.refuse_picked(Some(outpoints))?;
     let dest = btc.get_new_address().map_err(|e| e.to_string())?;
     let mut psbt = btc
@@ -1154,7 +1159,7 @@ pub fn consolidate_utxos(
                 .into(),
         );
     }
-    let tx = psbt.extract_tx();
+    let tx = psbt.extract_tx_unchecked_fee_rate();
     let txid = btc.broadcast(tx).map_err(|e| e.to_string())?;
     Ok(txid.to_string())
 }
@@ -1168,7 +1173,7 @@ pub fn consolidate_utxos(
 /// signature over the same coins).
 #[cfg(feature = "hardware")]
 pub fn sign_transaction_hw(
-    state: &AppState,
+    state: &mut AppState,
     wallet_id: &str,
     outputs: &BtcOutputs,
     fee_rate: f32,
@@ -1184,9 +1189,9 @@ pub fn sign_transaction_hw(
         }
         _ => return Err("Not a hardware wallet".into()),
     };
-
-    let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
     let holds = BtcHolds::of(state);
+
+    let btc = state.bitcoin.as_mut().ok_or("Bitcoin wallet not open")?;
     holds.refuse_picked(utxos.as_deref())?;
     let psbt = btc
         .create_tx_multi(outputs, fee_rate, None, utxos, &holds.left_out())
@@ -1203,7 +1208,7 @@ pub fn sign_transaction_hw(
 /// keeps the signed PSBT.
 #[cfg(feature = "hardware")]
 pub fn send_bitcoin_hw(
-    state: &AppState,
+    state: &mut AppState,
     wallet_id: &str,
     outputs: &BtcOutputs,
     fee_rate: f32,
@@ -1215,13 +1220,13 @@ pub fn send_bitcoin_hw(
 
 /// Build an unsigned PSBT for an air-gap wallet. Returns base64 PSBT for export.
 pub fn build_unsigned_psbt(
-    state: &AppState,
+    state: &mut AppState,
     outputs: &BtcOutputs,
     fee_rate: f32,
     utxos: Option<Vec<String>>,
 ) -> Result<String, String> {
-    let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
     let holds = BtcHolds::of(state);
+    let btc = state.bitcoin.as_mut().ok_or("Bitcoin wallet not open")?;
     holds.refuse_picked(utxos.as_deref())?;
     let psbt = btc
         .create_tx_multi(outputs, fee_rate, None, utxos, &holds.left_out())
@@ -1230,10 +1235,13 @@ pub fn build_unsigned_psbt(
 }
 
 /// Broadcast a signed PSBT (for air-gap: user signed externally). Returns txid.
-pub fn broadcast_signed_psbt(state: &AppState, signed_psbt_b64: &str) -> Result<String, String> {
-    let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
+pub fn broadcast_signed_psbt(
+    state: &mut AppState,
+    signed_psbt_b64: &str,
+) -> Result<String, String> {
     let mut psbt = WalletManager::psbt_from_base64(signed_psbt_b64).map_err(|e| e.to_string())?;
     BtcHolds::of(state).refuse_reserved(&psbt)?;
+    let btc = state.bitcoin.as_mut().ok_or("Bitcoin wallet not open")?;
     let tx = btc
         .finalize_external(&mut psbt)
         .map_err(|e| e.to_string())?;
@@ -1244,7 +1252,7 @@ pub fn broadcast_signed_psbt(state: &AppState, signed_psbt_b64: &str) -> Result<
 /// Display the next receive address on the connected hardware wallet screen.
 /// Returns the address string after the device confirms it.
 #[cfg(feature = "hardware")]
-pub fn get_hw_address(state: &AppState, wallet_id: &str) -> Result<String, String> {
+pub fn get_hw_address(state: &mut AppState, wallet_id: &str) -> Result<String, String> {
     let entry = state.registry.find(wallet_id).ok_or("Wallet not found")?;
     let fingerprint = match &entry.profile {
         WalletProfile::HardwareWallet {
@@ -1253,7 +1261,7 @@ pub fn get_hw_address(state: &AppState, wallet_id: &str) -> Result<String, Strin
         _ => return Err("Not a USB hardware wallet".into()),
     };
 
-    let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
+    let btc = state.bitcoin.as_mut().ok_or("Bitcoin wallet not open")?;
 
     // Get the current address index from BDK without incrementing.
     let addr_info = btc.get_new_address().map_err(|e| e.to_string())?;

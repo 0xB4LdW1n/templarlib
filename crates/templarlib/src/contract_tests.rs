@@ -2535,7 +2535,7 @@ fn a_wallet_created_before_joining_a_lab_reopens_on_the_labs_chains() {
     assert_eq!(testnet_db.len(), 1, "{testnet_db:?}");
     {
         let b = env.state.bitcoin.as_ref().unwrap();
-        assert_eq!(b.network(), bdk::bitcoin::Network::Testnet);
+        assert_eq!(b.network(), bdk_wallet::bitcoin::Network::Testnet);
     }
 
     let (lab, _slot) = lab_server(&"66".repeat(32));
@@ -2555,22 +2555,22 @@ fn a_wallet_created_before_joining_a_lab_reopens_on_the_labs_chains() {
         .to_string();
     assert!(regtest_btc.starts_with("bcrt1"), "{regtest_btc}");
     let b = env.state.bitcoin.as_ref().unwrap();
-    assert_eq!(b.network(), bdk::bitcoin::Network::Regtest);
+    assert_eq!(b.network(), bdk_wallet::bitcoin::Network::Regtest);
     assert_eq!(
         b.backend(),
         &templar_core::BitcoinBackend::regtest("tcp://127.0.0.1:19060")
     );
     // The wallet's own descriptor, re-encoded for regtest.
     use std::str::FromStr;
-    let addr = bdk::bitcoin::Address::from_str(&regtest_btc)
+    let addr = bdk_wallet::bitcoin::Address::from_str(&regtest_btc)
         .unwrap()
-        .require_network(bdk::bitcoin::Network::Regtest)
+        .require_network(bdk_wallet::bitcoin::Network::Regtest)
         .unwrap();
     assert!(b.is_mine(&addr.script_pubkey()));
     // Its own database under bitcoin-regtest/, the testnet one untouched.
     let regtest_db = env.dir.join("bitcoin-regtest").join(&testnet_db[0]);
-    assert!(regtest_db.is_dir(), "{regtest_db:?}");
-    assert!(env.dir.join(&testnet_db[0]).is_dir());
+    assert!(regtest_db.is_file(), "{regtest_db:?}");
+    assert!(env.dir.join(&testnet_db[0]).is_file());
     let liq = env.state.liquid.as_ref().unwrap();
     assert!(liq.network().unwrap().is_regtest());
     let lbtc = env.ok(
@@ -6605,9 +6605,7 @@ mod payjoin_send {
     use std::str::FromStr;
     use std::sync::{Arc, Mutex};
 
-    use bdk::bitcoin::psbt::PartiallySignedTransaction as BdkPsbt;
-    use bdk::database::BatchOperations;
-    use bdk::{BlockTime, KeychainKind, LocalUtxo, SignOptions, TransactionDetails};
+    use bdk_wallet::bitcoin::{Amount, Psbt as BdkPsbt};
     use payjoin::bitcoin as pjb;
     use payjoin::persist::InMemoryPersister;
     use payjoin::receive::InputPair;
@@ -6659,79 +6657,112 @@ mod payjoin_send {
         let mut env = TestEnv::new();
         let id = env.create_test_wallet();
         env.ok("open_wallet", json!({ "wallet_id": id }));
-        fund(&env, amounts);
+        fund(&mut env, amounts);
         (env, id)
     }
 
-    fn fund(env: &TestEnv, amounts: &[u64]) -> bdk::bitcoin::Txid {
-        fund_wallet(env.state.bitcoin.as_ref().expect("wallet open"), amounts)
+    fn fund(env: &mut TestEnv, amounts: &[u64]) -> bdk_wallet::bitcoin::Txid {
+        fund_wallet(env.state.bitcoin.as_mut().expect("wallet open"), amounts)
     }
 
-    /// Pays `amounts` to `btc`: one confirmed transaction written straight
-    /// into its database.
-    fn fund_wallet(btc: &WalletManager, amounts: &[u64]) -> bdk::bitcoin::Txid {
-        use bdk::bitcoin::absolute::LockTime;
-        use bdk::bitcoin::{OutPoint, Transaction, TxIn, TxOut};
+    /// Block `height` of the test chain, with a made-up hash.
+    fn block(height: u32) -> bdk_wallet::chain::BlockId {
+        use bdk_wallet::bitcoin::hashes::Hash;
+        let mut hash = [0u8; 32];
+        hash[..4].copy_from_slice(&height.to_be_bytes());
+        hash[31] = 0xb1;
+        bdk_wallet::chain::BlockId {
+            height,
+            hash: bdk_wallet::bitcoin::BlockHash::from_byte_array(hash),
+        }
+    }
+
+    /// Applies to `btc` what a sync would bring: the chain up to block 200
+    /// (and `height`), `tx` confirmed in block `height`, and `prevouts`, the
+    /// coins of other wallets it spends (an Electrum sync fetches them).
+    fn apply_synced(
+        btc: &mut WalletManager,
+        tx: &bdk_wallet::bitcoin::Transaction,
+        height: Option<u32>,
+        prevouts: &[(bdk_wallet::bitcoin::OutPoint, bdk_wallet::bitcoin::TxOut)],
+    ) {
+        let mut chain = btc.wallet.latest_checkpoint();
+        for h in [Some(200), height].into_iter().flatten() {
+            chain = chain.insert(block(h));
+        }
+        let mut tx_update = bdk_wallet::chain::TxUpdate::default();
+        tx_update.txs = vec![Arc::new(tx.clone())];
+        tx_update.txouts = prevouts.iter().cloned().collect();
+        if let Some(h) = height {
+            let anchor = bdk_wallet::chain::ConfirmationBlockTime {
+                block_id: block(h),
+                confirmation_time: 1_700_000_000 + 6 * u64::from(h.saturating_sub(100)),
+            };
+            tx_update.anchors = [(anchor, tx.compute_txid())].into();
+        }
+        btc.wallet
+            .apply_update(bdk_wallet::Update {
+                chain: Some(chain),
+                tx_update,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    /// Pays `amounts` to `btc`: one transaction confirmed in block 100 (the
+    /// tip is 200) paying fresh addresses of it.
+    fn fund_wallet(btc: &mut WalletManager, amounts: &[u64]) -> bdk_wallet::bitcoin::Txid {
+        use bdk_wallet::bitcoin::absolute::LockTime;
+        use bdk_wallet::bitcoin::transaction::Version;
+        use bdk_wallet::bitcoin::{Transaction, TxIn, TxOut};
         let output: Vec<TxOut> = amounts
             .iter()
             .map(|&value| TxOut {
-                value,
+                value: Amount::from_sat(value),
                 script_pubkey: btc.get_new_address().unwrap().address.script_pubkey(),
             })
             .collect();
         let funding = Transaction {
-            version: 2,
+            version: Version::TWO,
             lock_time: LockTime::ZERO,
             input: vec![TxIn::default()],
             output,
         };
-        let txid = funding.txid();
-        // sled handles share storage: the clone writes what the wallet reads.
-        let mut db = (*btc.wallet.database()).clone();
-        db.set_tx(&TransactionDetails {
-            transaction: Some(funding.clone()),
-            txid,
-            received: amounts.iter().sum(),
-            sent: 0,
-            fee: None,
-            confirmation_time: Some(BlockTime {
-                height: 100,
-                timestamp: 1_700_000_000,
-            }),
-        })
-        .unwrap();
-        for (vout, txout) in funding.output.iter().enumerate() {
-            db.set_utxo(&LocalUtxo {
-                outpoint: OutPoint::new(txid, vout as u32),
-                txout: txout.clone(),
-                keychain: KeychainKind::External,
-                is_spent: false,
-            })
-            .unwrap();
-        }
-        txid
+        apply_synced(btc, &funding, Some(100), &[]);
+        funding.compute_txid()
     }
 
-    /// Records a transaction in the open wallet's history, as a sync would.
-    fn record(env: &TestEnv, tx: &bdk::bitcoin::Transaction) {
+    /// `tx`, spending coins of the open wallet, signed by it: a wallet
+    /// takes an unconfirmed spend of its coins only with valid signatures.
+    fn signed(
+        env: &TestEnv,
+        tx: bdk_wallet::bitcoin::Transaction,
+    ) -> bdk_wallet::bitcoin::Transaction {
+        let btc = env.state.bitcoin.as_ref().expect("wallet open");
+        let mut psbt = BdkPsbt::from_unsigned_tx(tx).unwrap();
+        for (txin, input) in psbt.unsigned_tx.input.iter().zip(psbt.inputs.iter_mut()) {
+            input.witness_utxo = Some(
+                btc.own_utxo(&txin.previous_output)
+                    .expect("a coin of this wallet")
+                    .txout,
+            );
+        }
+        btc.sign_no_finalize(&mut psbt).unwrap();
+        btc.finalize_external(&mut psbt).unwrap()
+    }
+
+    /// Records a transaction in the open wallet's history, as a sync would:
+    /// in the mempool, seen after any transaction it replaces.
+    fn record(env: &mut TestEnv, tx: &bdk_wallet::bitcoin::Transaction) {
         record_at(env, tx, None);
     }
 
-    fn record_at(env: &TestEnv, tx: &bdk::bitcoin::Transaction, block: Option<u32>) {
-        let btc = env.state.bitcoin.as_ref().expect("wallet open");
-        let mut db = (*btc.wallet.database()).clone();
-        db.set_tx(&TransactionDetails {
-            transaction: Some(tx.clone()),
-            txid: tx.txid(),
-            received: 0,
-            sent: 0,
-            fee: None,
-            confirmation_time: block.map(|height| BlockTime {
-                height,
-                timestamp: 1_700_000_600,
-            }),
-        })
-        .unwrap();
+    fn record_at(env: &mut TestEnv, tx: &bdk_wallet::bitcoin::Transaction, block: Option<u32>) {
+        let btc = env.state.bitcoin.as_mut().expect("wallet open");
+        match block {
+            None => btc.record_sent(tx.clone()),
+            Some(_) => apply_synced(btc, tx, block, &[]),
+        }
     }
 
     /// The signed Original a session stored.
@@ -6749,7 +6780,7 @@ mod payjoin_send {
     fn ready_v1(
         env: &mut TestEnv,
         id: &str,
-    ) -> (Value, Arc<Mutex<Vec<bdk::bitcoin::Transaction>>>) {
+    ) -> (Value, Arc<Mutex<Vec<bdk_wallet::bitcoin::Transaction>>>) {
         let payee = Arc::new(Payee::new());
         serve_v1(env, payee.clone());
         let sent = capture_broadcasts(env);
@@ -6760,7 +6791,7 @@ mod payjoin_send {
     }
 
     /// Takes the session's broadcasts instead of the network.
-    fn capture_broadcasts(env: &mut TestEnv) -> Arc<Mutex<Vec<bdk::bitcoin::Transaction>>> {
+    fn capture_broadcasts(env: &mut TestEnv) -> Arc<Mutex<Vec<bdk_wallet::bitcoin::Transaction>>> {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let log = sent.clone();
         env.state.payjoin_broadcast = Some(Arc::new(move |tx| {
@@ -6789,7 +6820,7 @@ mod payjoin_send {
     impl Payee {
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let wallet = WalletManager::new_on(
+            let mut wallet = WalletManager::new_on(
                 &BitcoinBackend::testnet_default(),
                 dir.path(),
                 PAYEE_MNEMONIC,
@@ -6817,29 +6848,38 @@ mod payjoin_send {
         }
 
         fn pays_me(&self, script: &pjb::Script) -> bool {
-            let mine = bdk::bitcoin::Address::from_str(&self.address)
+            let mine = bdk_wallet::bitcoin::Address::from_str(&self.address)
                 .unwrap()
                 .assume_checked()
                 .script_pubkey();
             script.as_bytes() == mine.as_bytes()
         }
 
-        /// Signs and finalizes the receiver's own input.
+        /// Signs and finalizes the receiver's own input. Its coin is made
+        /// up (no wallet history holds it), so the wallet's payjoin signer,
+        /// which checks the coin against the history, is not used.
         fn sign(&self, psbt: &pjb::Psbt) -> Result<pjb::Psbt, payjoin::ImplementationError> {
-            let mut bdk_psbt = BdkPsbt::from_str(&psbt.to_string())
-                .map_err(|e| payjoin::ImplementationError::from(e.to_string().as_str()))?;
-            let options = SignOptions {
-                trust_witness_utxo: true,
-                ..Default::default()
-            };
+            use bdk_wallet::miniscript::psbt::PsbtExt;
+            let fail = |e: String| payjoin::ImplementationError::from(e.as_str());
+            let mut psbt = psbt.clone();
             self.wallet
                 .lock()
                 .unwrap()
-                .wallet
-                .sign(&mut bdk_psbt, options)
-                .map_err(|e| payjoin::ImplementationError::from(e.to_string().as_str()))?;
-            pjb::Psbt::from_str(&bdk_psbt.to_string())
-                .map_err(|e| payjoin::ImplementationError::from(e.to_string().as_str()))
+                .sign_no_finalize(&mut psbt)
+                .map_err(|e| fail(e.to_string()))?;
+            let index = psbt
+                .unsigned_tx
+                .input
+                .iter()
+                .position(|i| {
+                    i.previous_output.vout == 3
+                        && i.previous_output.txid.to_string() == "ab".repeat(32)
+                })
+                .ok_or_else(|| fail("the proposal leaves out the receiver's coin".into()))?;
+            let secp = bdk_wallet::bitcoin::secp256k1::Secp256k1::verification_only();
+            psbt.finalize_inp_mut(&secp, index)
+                .map_err(|e| fail(e.to_string()))?;
+            Ok(psbt)
         }
 
         /// A BIP 78 receiver answering one POST: the proposal, base64.
@@ -7114,7 +7154,7 @@ mod payjoin_send {
         let own = env
             .state
             .bitcoin
-            .as_ref()
+            .as_mut()
             .unwrap()
             .get_new_address()
             .unwrap()
@@ -7245,7 +7285,7 @@ mod payjoin_send {
         let txs = sent.lock().unwrap().clone();
         assert_eq!(txs.len(), 1);
         let tx = &txs[0];
-        assert_eq!(done["txid"], json!(tx.txid().to_string()));
+        assert_eq!(done["txid"], json!(tx.compute_txid().to_string()));
         assert_eq!(tx.input.len(), inputs.len());
         assert!(
             tx.input.iter().all(|i| !i.witness.is_empty()),
@@ -7265,7 +7305,7 @@ mod payjoin_send {
         assert!(err.starts_with("PAYJOIN_STATE: "), "{err}");
 
         // The history marks the payjoin once the wallet has seen it.
-        record(&env, tx);
+        record(&mut env, tx);
         let history = env.ok("list_activity", json!({ "wallet_id": id }));
         let row = history
             .as_array()
@@ -7300,7 +7340,7 @@ mod payjoin_send {
 
         // Another PSBT, even signed by this wallet: refused. (A fresh coin:
         // the session holds the first one.)
-        fund(&env, &[30_000]);
+        fund(&mut env, &[30_000]);
         let other = env.ok(
             "build_unsigned_psbt",
             json!({ "wallet_id": id, "address": payee.address, "amount_sats": 1_000, "fee_rate": 2.0 }),
@@ -7324,7 +7364,7 @@ mod payjoin_send {
         assert_eq!(sent.lock().unwrap().len(), 1);
         assert_eq!(
             done["txid"],
-            json!(sent.lock().unwrap()[0].txid().to_string())
+            json!(sent.lock().unwrap()[0].compute_txid().to_string())
         );
     }
 
@@ -7413,7 +7453,7 @@ mod payjoin_send {
         let ids = json!({ "wallet_id": id, "id": s["id"] });
         env.ok("payjoin_step", ids.clone());
         let original = original_of(&env, &id, &s);
-        record(&env, &original.extract_tx());
+        record(&mut env, &original.extract_tx_unchecked_fee_rate());
         // finish finds it and records the session as fallback.
         let err = env.err("payjoin_finish", ids.clone());
         assert!(
@@ -7440,32 +7480,35 @@ mod payjoin_send {
         // prevouts): one input is the receiver's, and the change is an
         // ordinary coin of this wallet.
         let change = {
-            let btc = env.state.bitcoin.as_ref().unwrap();
-            let mut db = (*btc.wallet.database()).clone();
-            db.set_tx(&TransactionDetails {
-                transaction: Some(payjoin.clone()),
-                txid: payjoin.txid(),
-                received: 0,
-                sent: 0,
-                fee: Some(s["proposal"]["fee_sats"].as_u64().unwrap()),
-                confirmation_time: None,
-            })
-            .unwrap();
-            let (vout, out) = payjoin
+            let btc = env.state.bitcoin.as_mut().unwrap();
+            let fee = s["proposal"]["fee_sats"].as_u64().unwrap();
+            let out_total: u64 = payjoin.output.iter().map(|o| o.value.to_sat()).sum();
+            let own_in: u64 = payjoin
+                .input
+                .iter()
+                .filter_map(|i| btc.own_utxo(&i.previous_output))
+                .map(|u| u.txout.value.to_sat())
+                .sum();
+            let foreign: Vec<_> = payjoin
+                .input
+                .iter()
+                .filter(|i| btc.own_utxo(&i.previous_output).is_none())
+                .map(|i| i.previous_output)
+                .collect();
+            assert_eq!(foreign.len(), 1, "one coin of the receiver");
+            let theirs = bdk_wallet::bitcoin::TxOut {
+                value: Amount::from_sat(fee + out_total - own_in),
+                script_pubkey: pj_script("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"),
+            };
+            apply_synced(btc, &payjoin, None, &[(foreign[0], theirs)]);
+            btc.record_sent(payjoin.clone());
+            let (vout, _) = payjoin
                 .output
                 .iter()
                 .enumerate()
                 .find(|(_, o)| btc.is_mine(&o.script_pubkey))
                 .expect("change");
-            let outpoint = bdk::bitcoin::OutPoint::new(payjoin.txid(), vout as u32);
-            db.set_utxo(&LocalUtxo {
-                outpoint,
-                txout: out.clone(),
-                keychain: KeychainKind::Internal,
-                is_spent: false,
-            })
-            .unwrap();
-            outpoint.to_string()
+            bdk_wallet::bitcoin::OutPoint::new(payjoin.compute_txid(), vout as u32).to_string()
         };
         let history = env.ok("list_activity", json!({ "wallet_id": id }));
         let row = history
@@ -7519,13 +7562,32 @@ mod payjoin_send {
         // Without a spendable output of ours, nothing can speed it up, and
         // the reason says why.
         {
-            let btc = env.state.bitcoin.as_ref().unwrap();
-            let mut db = (*btc.wallet.database()).clone();
-            let mut spent = btc
-                .own_utxo(&bdk::bitcoin::OutPoint::from_str(&change).unwrap())
-                .unwrap();
-            spent.is_spent = true;
-            db.set_utxo(&spent).unwrap();
+            use bdk_wallet::bitcoin::{absolute::LockTime, transaction::Version};
+            use bdk_wallet::bitcoin::{ScriptBuf, Transaction, TxIn, TxOut};
+            let coin = bdk_wallet::bitcoin::OutPoint::from_str(&change).unwrap();
+            let value = env
+                .state
+                .bitcoin
+                .as_ref()
+                .unwrap()
+                .own_utxo(&coin)
+                .unwrap()
+                .txout
+                .value;
+            let child = Transaction {
+                version: Version::TWO,
+                lock_time: LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: coin,
+                    ..Default::default()
+                }],
+                output: vec![TxOut {
+                    value: value - Amount::from_sat(1_000),
+                    script_pubkey: ScriptBuf::new_op_return([]),
+                }],
+            };
+            let child = signed(&env, child);
+            record(&mut env, &child);
         }
         let history = env.ok("list_activity", json!({ "wallet_id": id }));
         let row = history
@@ -7621,7 +7683,8 @@ mod payjoin_send {
         let (s, sent) = ready_v1(&mut env, &id);
         let ids = json!({ "wallet_id": id, "id": s["id"] });
         // The receiver broadcast the Original while the proposal waited.
-        record(&env, &original_of(&env, &id, &s).extract_tx());
+        let original = original_of(&env, &id, &s).extract_tx_unchecked_fee_rate();
+        record(&mut env, &original);
         let st = env.ok("payjoin_step", ids.clone());
         assert_eq!(st["state"], json!("fallback"), "{st}");
         assert_eq!(st["txid"], s["original_txid"]);
@@ -7659,7 +7722,8 @@ mod payjoin_send {
             env.ok("payjoin_step", ids.clone())["state"],
             json!("failed")
         );
-        record(&env, &original_of(&env, &id, &s).extract_tx());
+        let original = original_of(&env, &id, &s).extract_tx_unchecked_fee_rate();
+        record(&mut env, &original);
         let st = env.ok("payjoin_step", ids);
         assert_eq!(st["state"], json!("fallback"), "{st}");
         // Why it went out without payjoin: the receiver's error, first.
@@ -7684,9 +7748,9 @@ mod payjoin_send {
             .unwrap()
             .finalize_external(&mut signed)
             .unwrap();
-        record(&env, &payjoin);
+        record(&mut env, &payjoin);
         let done = env.ok("payjoin_finish", ids.clone());
-        assert_eq!(done["txid"], json!(payjoin.txid().to_string()));
+        assert_eq!(done["txid"], json!(payjoin.compute_txid().to_string()));
         assert!(sent.lock().unwrap().is_empty(), "nothing broadcast again");
         let st = env.ok("payjoin_step", ids.clone());
         assert_eq!(st["state"], json!("completed"));
@@ -7719,8 +7783,8 @@ mod payjoin_send {
 
     #[test]
     fn a_session_whose_coin_was_spent_elsewhere_can_be_forgotten() {
-        use bdk::bitcoin::absolute::LockTime;
-        use bdk::bitcoin::{Transaction, TxIn, TxOut};
+        use bdk_wallet::bitcoin::absolute::LockTime;
+        use bdk_wallet::bitcoin::{Transaction, TxIn, TxOut};
         let (mut env, id) = funded_env(&[100_000]);
         let (s, sent) = ready_v1(&mut env, &id);
         let ids = json!({ "wallet_id": id, "id": s["id"] });
@@ -7731,19 +7795,20 @@ mod payjoin_send {
         // spends the Original's coin, and a sync records it.
         let coin = original_of(&env, &id, &s).unsigned_tx.input[0].previous_output;
         let elsewhere = Transaction {
-            version: 2,
+            version: bdk_wallet::bitcoin::transaction::Version::TWO,
             lock_time: LockTime::ZERO,
             input: vec![TxIn {
                 previous_output: coin,
                 ..Default::default()
             }],
             output: vec![TxOut {
-                value: 99_000,
+                value: Amount::from_sat(99_000),
                 script_pubkey: pj_script("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"),
             }],
         };
-        let txid = elsewhere.txid().to_string();
-        record(&env, &elsewhere);
+        let elsewhere = signed(&env, elsewhere);
+        let txid = elsewhere.compute_txid().to_string();
+        record(&mut env, &elsewhere);
 
         let st = env.ok("payjoin_step", ids.clone());
         assert_eq!(st["state"], json!("failed"), "{st}");
@@ -7785,15 +7850,15 @@ mod payjoin_send {
         let original = original_of(&env, &id, &s);
         let mut elsewhere = elsewhere.clone();
         elsewhere.input[0].previous_output = original.unsigned_tx.input[0].previous_output;
-        record(&env, &original.extract_tx());
-        record_at(&env, &elsewhere, Some(101));
+        record(&mut env, &original.extract_tx_unchecked_fee_rate());
+        record_at(&mut env, &elsewhere, Some(101));
         let st = env.ok("payjoin_step", ids.clone());
         assert_eq!(st["state"], json!("failed"), "{st}");
         assert!(env.ok("payjoin_forget", ids).is_null());
     }
 
-    fn pj_script(address: &str) -> bdk::bitcoin::ScriptBuf {
-        bdk::bitcoin::Address::from_str(address)
+    fn pj_script(address: &str) -> bdk_wallet::bitcoin::ScriptBuf {
+        bdk_wallet::bitcoin::Address::from_str(address)
             .unwrap()
             .assume_checked()
             .script_pubkey()
@@ -8028,7 +8093,7 @@ mod payjoin_send {
         let done = env.ok("payjoin_finish", ids);
         let txs = sent.lock().unwrap();
         assert_eq!(txs.len(), 1);
-        assert_eq!(done["txid"], json!(txs[0].txid().to_string()));
+        assert_eq!(done["txid"], json!(txs[0].compute_txid().to_string()));
         assert!(txs[0].input.iter().all(|i| !i.witness.is_empty()));
     }
 
@@ -8231,26 +8296,16 @@ mod payjoin_send {
             .into_iter()
             .next()
             .expect("B has a coin");
-        let coin = InputPair::new_p2wpkh(
-            pjb::TxOut {
-                value: pjb::Amount::from_sat(coin.txout.value),
-                script_pubkey: pjb::ScriptBuf::from_bytes(coin.txout.script_pubkey.to_bytes()),
-            },
-            pjb::OutPoint::from_str(&coin.outpoint.to_string()).unwrap(),
-        )
-        .unwrap();
-        let b_script = bdk::bitcoin::Address::from_str(&payee)
+        let coin_outpoint = coin.outpoint;
+        let coin = InputPair::new_p2wpkh(coin.txout.clone(), coin.outpoint).unwrap();
+        let b_script = bdk_wallet::bitcoin::Address::from_str(&payee)
             .unwrap()
             .assume_checked()
             .script_pubkey();
         let sign = |psbt: &pjb::Psbt| {
-            let mut p = BdkPsbt::from_str(&psbt.to_string()).unwrap();
-            let options = SignOptions {
-                trust_witness_utxo: true,
-                ..Default::default()
-            };
-            b_btc.wallet.sign(&mut p, options).unwrap();
-            Ok(pjb::Psbt::from_str(&p.to_string()).unwrap())
+            let mut p = psbt.clone();
+            b_btc.sign_payjoin_input(&mut p, &coin_outpoint).unwrap();
+            Ok(p)
         };
         let proposal = original
             .assume_interactive_receiver()
@@ -8466,7 +8521,11 @@ mod payjoin_send {
             WalletManager::psbt_from_base64(file["original_psbt"].as_str().unwrap()).unwrap();
         let btc = env.state.bitcoin.as_ref().unwrap();
         let (predicted, heaviest) = btc.signed_weight_estimate(&original).unwrap();
-        let actual = original.clone().extract_tx().weight().to_wu();
+        let actual = original
+            .clone()
+            .extract_tx_unchecked_fee_rate()
+            .weight()
+            .to_wu();
         assert!(
             predicted >= actual && predicted - actual <= 4,
             "{predicted} vs {actual}"
@@ -8666,11 +8725,24 @@ mod payjoin_send {
         let utxos = env.ok("list_utxos", json!({ "wallet_id": id, "chain": "BTC" }));
         assert_eq!(utxo(&utxos, &coin)["reserved"], json!(true));
 
-        // Settled: released (the wallet sees the coin spent at its next sync).
-        env.ok("payjoin_fallback", ids);
+        // Settled: released. The Original is in the wallet's history from
+        // the moment it leaves: the coin is spent, its change is free.
+        let fallback = env.ok("payjoin_fallback", ids);
         let utxos = env.ok("list_utxos", json!({ "wallet_id": id, "chain": "BTC" }));
-        assert_eq!(utxo(&utxos, &coin)["reserved"], json!(false));
-        env.ok("preview_transaction", pay(10_000, picked));
+        let rows = utxos.as_array().unwrap();
+        assert!(rows.iter().all(|u| u["outpoint"] != json!(coin)), "{utxos}");
+        let change = rows
+            .iter()
+            .find(|u| {
+                u["outpoint"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(fallback["txid"].as_str().unwrap())
+            })
+            .expect("the Original's change");
+        assert_eq!(change["reserved"], json!(false));
+        let change = Some(vec![change["outpoint"].as_str().unwrap().to_string()]);
+        env.ok("preview_transaction", pay(10_000, change));
     }
 
     #[test]
@@ -8785,7 +8857,7 @@ mod payjoin_send {
     fn waiting_v2(
         env: &mut TestEnv,
         id: &str,
-    ) -> (Value, Arc<Mutex<Vec<bdk::bitcoin::Transaction>>>) {
+    ) -> (Value, Arc<Mutex<Vec<bdk_wallet::bitcoin::Transaction>>>) {
         let dir = Directory::new();
         let payee = Payee::new();
         let (_receiver, _events, uri) = v2_receiver(&dir, &payee);
@@ -8813,7 +8885,7 @@ mod payjoin_send {
         p
     }
 
-    fn inputs_of(tx: &bdk::bitcoin::Transaction) -> BTreeSet<String> {
+    fn inputs_of(tx: &bdk_wallet::bitcoin::Transaction) -> BTreeSet<String> {
         tx.input
             .iter()
             .map(|i| i.previous_output.to_string())
@@ -8835,7 +8907,7 @@ mod payjoin_send {
         let (mut env, id) = funded_env(&[100_000]);
         let (s, sent) = waiting_v2(&mut env, &id);
         let ids = json!({ "wallet_id": id, "id": s["id"] });
-        let original = original_of(&env, &id, &s).extract_tx();
+        let original = original_of(&env, &id, &s).extract_tx_unchecked_fee_rate();
         let coins = inputs_of(&original);
         assert!(reserved(&mut env, &id, &coins));
         let err = env.err("payjoin_forget", ids.clone());
@@ -8869,7 +8941,7 @@ mod payjoin_send {
         let txs = sent.lock().unwrap().clone();
         assert_eq!(txs.len(), 1);
         let void = &txs[0];
-        assert_eq!(done["txid"], json!(void.txid().to_string()));
+        assert_eq!(done["txid"], json!(void.compute_txid().to_string()));
         // Exactly the Original's inputs, signed, to one address of ours.
         assert_eq!(inputs_of(void), coins);
         assert_eq!(void.input.len(), original.input.len());
@@ -8882,7 +8954,7 @@ mod payjoin_send {
             .iter()
             .any(|o| o.script_pubkey == void.output[0].script_pubkey));
         assert_eq!(
-            void.output[0].value,
+            void.output[0].value.to_sat(),
             p["amount_sats"].as_u64().unwrap(),
             "{p}"
         );
@@ -8892,7 +8964,16 @@ mod payjoin_send {
         assert_eq!(listed[0]["state"], json!("cancelled"), "{listed}");
         assert_eq!(listed[0]["txid"], done["txid"]);
         assert_eq!(listed[0]["reason_code"], json!("cancelled"));
-        assert!(!reserved(&mut env, &id, &coins));
+        // In the wallet's history from the moment it leaves: the coins are
+        // spent, and what the cancellation returns is free.
+        let utxos = env.ok("list_utxos", json!({ "wallet_id": id, "chain": "BTC" }));
+        assert!(utxos
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|u| !coins.contains(u["outpoint"].as_str().unwrap())));
+        let back = format!("{}:0", done["txid"].as_str().unwrap());
+        assert_eq!(utxo(&utxos, &back)["reserved"], json!(false));
         // Asked again: the same answer, nothing sent twice.
         let again = env.ok("payjoin_cancel", ids.clone());
         assert_eq!(again["txid"], done["txid"]);
@@ -8908,19 +8989,6 @@ mod payjoin_send {
 
         // In the history the cancellation is a transfer to itself: like an
         // RBF cancel, a row that costs only its fee.
-        {
-            let btc = env.state.bitcoin.as_ref().unwrap();
-            let mut db = (*btc.wallet.database()).clone();
-            db.set_tx(&TransactionDetails {
-                transaction: Some(void.clone()),
-                txid: void.txid(),
-                received: void.output[0].value,
-                sent: 100_000,
-                fee: Some(fee),
-                confirmation_time: None,
-            })
-            .unwrap();
-        }
         let history = env.ok("list_activity", json!({ "wallet_id": id }));
         let row = history
             .as_array()
@@ -9013,8 +9081,8 @@ mod payjoin_send {
         let (s, sent) = waiting_v2(&mut env, &id);
         let ids = json!({ "wallet_id": id, "id": s["id"] });
         preview(&mut env, &ids, None);
-        let original = original_of(&env, &id, &s).extract_tx();
-        record(&env, &original);
+        let original = original_of(&env, &id, &s).extract_tx_unchecked_fee_rate();
+        record(&mut env, &original);
         let err = env.err("payjoin_cancel", ids.clone());
         assert!(
             err.starts_with("PAYJOIN_STATE: ") && err.contains("went out"),
@@ -9033,7 +9101,7 @@ mod payjoin_send {
         let (mut env, id) = funded_env(&[100_000]);
         let (s, _sent) = waiting_v2(&mut env, &id);
         let ids = json!({ "wallet_id": id, "id": s["id"] });
-        let original = original_of(&env, &id, &s).extract_tx();
+        let original = original_of(&env, &id, &s).extract_tx_unchecked_fee_rate();
         let original_fee = s["original_fee_sats"].as_u64().unwrap();
         let original_rate = original_fee as f64 / original.vsize() as f64;
 
@@ -9071,7 +9139,7 @@ mod payjoin_send {
         let (s, sent) = waiting_v2(&mut env, &id);
         let ids = json!({ "wallet_id": id, "id": s["id"] });
         preview(&mut env, &ids, None);
-        let original = original_of(&env, &id, &s).extract_tx();
+        let original = original_of(&env, &id, &s).extract_tx_unchecked_fee_rate();
         let coin = original.input[0].previous_output.to_string();
         let freeze = |frozen: bool| json!({ "wallet_id": id, "chain": "BTC", "outpoints": [coin], "frozen": frozen });
         env.ok("set_utxos_frozen", freeze(true));
@@ -9092,16 +9160,17 @@ mod payjoin_send {
         let (mut env, id) = funded_env(&[100_000]);
         let (s, _sent) = waiting_v2(&mut env, &id);
         let ids = json!({ "wallet_id": id, "id": s["id"] });
-        let coins = inputs_of(&original_of(&env, &id, &s).extract_tx());
+        let coins = inputs_of(&original_of(&env, &id, &s).extract_tx_unchecked_fee_rate());
         let p = preview(&mut env, &ids, None);
         let before = env.ok("payjoin_list", json!({ "wallet_id": id }))[0].clone();
 
         let tried = Arc::new(Mutex::new(Vec::new()));
         let log = tried.clone();
-        env.state.payjoin_broadcast = Some(Arc::new(move |tx: &bdk::bitcoin::Transaction| {
-            log.lock().unwrap().push(tx.clone());
-            Err("electrum: timeout".into())
-        }));
+        env.state.payjoin_broadcast =
+            Some(Arc::new(move |tx: &bdk_wallet::bitcoin::Transaction| {
+                log.lock().unwrap().push(tx.clone());
+                Err("electrum: timeout".into())
+            }));
         let err = env.err("payjoin_cancel", ids.clone());
         assert!(err.contains("timeout"), "{err}");
         let after = env.ok("payjoin_list", json!({ "wallet_id": id }))[0].clone();
@@ -9120,7 +9189,7 @@ mod payjoin_send {
         let done = env.ok("payjoin_cancel", ids.clone());
         let first = tried.lock().unwrap()[0].clone();
         assert_eq!(sent.lock().unwrap()[0], first);
-        assert_eq!(done["txid"], json!(first.txid().to_string()));
+        assert_eq!(done["txid"], json!(first.compute_txid().to_string()));
     }
 
     #[test]
@@ -9131,17 +9200,18 @@ mod payjoin_send {
         preview(&mut env, &ids, None);
         let tried = Arc::new(Mutex::new(Vec::new()));
         let log = tried.clone();
-        env.state.payjoin_broadcast = Some(Arc::new(move |tx: &bdk::bitcoin::Transaction| {
-            log.lock().unwrap().push(tx.clone());
-            Err("electrum: connection reset".into())
-        }));
+        env.state.payjoin_broadcast =
+            Some(Arc::new(move |tx: &bdk_wallet::bitcoin::Transaction| {
+                log.lock().unwrap().push(tx.clone());
+                Err("electrum: connection reset".into())
+            }));
         env.err("payjoin_cancel", ids.clone());
         // It reached the network after all.
         let void = tried.lock().unwrap()[0].clone();
-        record(&env, &void);
+        record(&mut env, &void);
         let s = env.ok("payjoin_step", ids);
         assert_eq!(s["state"], json!("cancelled"), "{s}");
-        assert_eq!(s["txid"], json!(void.txid().to_string()));
+        assert_eq!(s["txid"], json!(void.compute_txid().to_string()));
     }
 
     #[test]
@@ -9152,7 +9222,7 @@ mod payjoin_send {
         let p = preview(&mut env, &ids, None);
 
         // Another PSBT, even signed by this wallet: refused.
-        fund(&env, &[30_000]);
+        fund(&mut env, &[30_000]);
         let other = env.ok(
             "build_unsigned_psbt",
             json!({ "wallet_id": id, "address": s["address"], "amount_sats": 1_000, "fee_rate": 2.0 }),
@@ -9182,7 +9252,7 @@ mod payjoin_send {
         let done = env.ok("payjoin_cancel", params);
         let txs = sent.lock().unwrap().clone();
         assert_eq!(txs.len(), 1);
-        assert_eq!(done["txid"], json!(txs[0].txid().to_string()));
+        assert_eq!(done["txid"], json!(txs[0].compute_txid().to_string()));
         let listed = env.ok("payjoin_list", json!({ "wallet_id": id }));
         assert_eq!(listed[0]["state"], json!("cancelled"));
     }
@@ -9205,7 +9275,7 @@ mod payjoin_send {
         preview(&mut env, &ids, None);
         assert_eq!(pending(&mut env, &id), json!(true));
         // A broadcast that did not get through keeps it, signed.
-        env.state.payjoin_broadcast = Some(Arc::new(|_: &bdk::bitcoin::Transaction| {
+        env.state.payjoin_broadcast = Some(Arc::new(|_: &bdk_wallet::bitcoin::Transaction| {
             Err("electrum: timeout".into())
         }));
         env.err("payjoin_cancel", ids.clone());
@@ -9224,7 +9294,7 @@ mod payjoin_send {
         preview(&mut env, &ids, None);
         env.ok("payjoin_fallback", ids.clone());
         assert_eq!(
-            sent.lock().unwrap()[0].txid().to_string(),
+            sent.lock().unwrap()[0].compute_txid().to_string(),
             s["original_txid"]
         );
         assert_eq!(pending(&mut env, &id), json!(false));
@@ -9247,7 +9317,8 @@ mod payjoin_send {
         let (s, _sent) = waiting_v2(&mut env, &id);
         let ids = json!({ "wallet_id": id, "id": s["id"] });
         preview(&mut env, &ids, None);
-        record(&env, &original_of(&env, &id, &s).extract_tx());
+        let original = original_of(&env, &id, &s).extract_tx_unchecked_fee_rate();
+        record(&mut env, &original);
         let f = env.ok("payjoin_step", ids);
         assert_eq!(f["state"], json!("fallback"), "{f}");
         assert_eq!(f["cancel_pending"], json!(false), "{f}");
@@ -9260,13 +9331,13 @@ mod payjoin_send {
         let ids = json!({ "wallet_id": id, "id": s["id"] });
         preview(&mut env, &ids, None);
         env.ok("payjoin_cancel", ids.clone());
-        let original = original_of(&env, &id, &s).extract_tx();
+        let original = original_of(&env, &id, &s).extract_tx_unchecked_fee_rate();
         // Unconfirmed, the outbid Original changes nothing.
-        record(&env, &original);
+        record(&mut env, &original);
         let c = env.ok("payjoin_step", ids.clone());
         assert_eq!(c["state"], json!("cancelled"), "{c}");
         // Confirmed, it was paid after all.
-        record_at(&env, &original, Some(101));
+        record_at(&mut env, &original, Some(101));
         let f = env.ok("payjoin_step", ids.clone());
         assert_eq!(f["state"], json!("fallback"), "{f}");
         assert_eq!(f["reason_code"], json!("original_seen"), "{f}");
@@ -9352,11 +9423,11 @@ mod payjoin_send {
             TestEnv,
             String,
             Arc<Directory>,
-            Arc<Mutex<Vec<bdk::bitcoin::Transaction>>>,
+            Arc<Mutex<Vec<bdk_wallet::bitcoin::Transaction>>>,
         ) {
             let (mut env, id) = funded_env(&[]);
             if !amounts.is_empty() {
-                fund(&env, amounts);
+                fund(&mut env, amounts);
             }
             let dir = Directory::new();
             serve(&mut env, dir.clone());
@@ -9412,45 +9483,45 @@ mod payjoin_send {
         impl Payer {
             fn new(amounts: &[u64]) -> Self {
                 let dir = tempfile::tempdir().unwrap();
-                let wallet = WalletManager::new_on(
+                let mut wallet = WalletManager::new_on(
                     &BitcoinBackend::testnet_default(),
                     dir.path(),
                     PAYEE_MNEMONIC,
                 )
                 .unwrap();
-                fund_wallet(&wallet, amounts);
+                fund_wallet(&mut wallet, amounts);
                 Self { wallet, _dir: dir }
             }
 
             /// An Original of `wallet` paying `amount` to `address`, signed.
-            fn original_from(wallet: &WalletManager, address: &str, amount: u64) -> BdkPsbt {
+            fn original_from(wallet: &mut WalletManager, address: &str, amount: u64) -> BdkPsbt {
                 Self::original_at(wallet, address, amount, 2.0)
             }
 
             /// The same at `sat_vb`.
             fn original_at(
-                wallet: &WalletManager,
+                wallet: &mut WalletManager,
                 address: &str,
                 amount: u64,
                 sat_vb: f32,
             ) -> BdkPsbt {
-                let script = bdk::bitcoin::Address::from_str(address)
+                let script = bdk_wallet::bitcoin::Address::from_str(address)
                     .unwrap()
                     .assume_checked()
                     .script_pubkey();
+                // Built by BDK directly: the wallet's own builders refuse a
+                // fee rate above 1000 sat/vB, which a test needs.
                 let mut b = wallet.wallet.build_tx();
-                b.add_recipient(script, amount)
-                    .fee_rate(bdk::FeeRate::from_sat_per_vb(sat_vb));
-                let (mut psbt, _) = b.finish().unwrap();
-                assert!(wallet
-                    .wallet
-                    .sign(&mut psbt, SignOptions::default())
-                    .unwrap());
+                b.add_recipient(script, Amount::from_sat(amount)).fee_rate(
+                    bdk_wallet::bitcoin::FeeRate::from_sat_per_kwu((sat_vb * 250.0).ceil() as u64),
+                );
+                let mut psbt = b.finish().unwrap();
+                assert!(wallet.sign(&mut psbt).unwrap());
                 psbt
             }
 
-            fn original(&self, address: &str, amount: u64) -> BdkPsbt {
-                Self::original_from(&self.wallet, address, amount)
+            fn original(&mut self, address: &str, amount: u64) -> BdkPsbt {
+                Self::original_from(&mut self.wallet, address, amount)
             }
 
             /// Posts `original` to the link's mailbox.
@@ -9507,14 +9578,10 @@ mod payjoin_send {
             }
 
             /// The payjoin: the proposal with the sender's inputs signed.
-            fn sign(&self, proposal: &pjb::Psbt) -> bdk::bitcoin::Transaction {
-                let mut psbt = BdkPsbt::from_str(&proposal.to_string()).unwrap();
-                let options = SignOptions {
-                    trust_witness_utxo: true,
-                    ..Default::default()
-                };
-                assert!(self.wallet.wallet.sign(&mut psbt, options).unwrap());
-                psbt.extract_tx()
+            fn sign(&self, proposal: &pjb::Psbt) -> bdk_wallet::bitcoin::Transaction {
+                let mut psbt = proposal.clone();
+                self.wallet.sign_no_finalize(&mut psbt).unwrap();
+                self.wallet.finalize_external(&mut psbt).unwrap()
             }
         }
 
@@ -9545,14 +9612,17 @@ mod payjoin_send {
             assert_eq!(w["state"], json!("waiting"), "{w}");
             assert!(w["last_error"].is_null(), "{w}");
 
-            let payer = Payer::new(&[200_000]);
+            let mut payer = Payer::new(&[200_000]);
             let original = payer.original(s["address"].as_str().unwrap(), 60_000);
-            let original_tx = original.clone().extract_tx();
+            let original_tx = original.clone().extract_tx_unchecked_fee_rate();
             let (polling, events) = Payer::send(&dir, s["uri"].as_str().unwrap(), &original);
 
             let r = env.ok("payjoin_receive_step", ids.clone());
             assert_eq!(r["state"], json!("request_ready"), "{r}");
-            assert_eq!(r["original_txid"], json!(original_tx.txid().to_string()));
+            assert_eq!(
+                r["original_txid"],
+                json!(original_tx.compute_txid().to_string())
+            );
             assert_eq!(r["received_sats"], json!(60_000));
             assert_eq!(r["can_contribute"], json!(true));
             assert_keys(
@@ -9609,11 +9679,11 @@ mod payjoin_send {
                 .iter()
                 .any(|i| i.previous_output.to_string() == coin));
             assert!(payjoin.input.iter().all(|i| !i.witness.is_empty()));
-            record(&env, &payjoin);
+            record(&mut env, &payjoin);
 
             let done = env.ok("payjoin_receive_step", ids.clone());
             assert_eq!(done["state"], json!("completed"), "{done}");
-            assert_eq!(done["txid"], json!(payjoin.txid().to_string()));
+            assert_eq!(done["txid"], json!(payjoin.compute_txid().to_string()));
             assert!(done["reason_code"].is_null(), "{done}");
             let utxos = env.ok("list_utxos", json!({ "wallet_id": id, "chain": "BTC" }));
             assert!(utxos
@@ -9631,7 +9701,7 @@ mod payjoin_send {
                     .as_array()
                     .unwrap()
                     .iter()
-                    .find(|t| t["txid"] == json!(payjoin.txid().to_string()))
+                    .find(|t| t["txid"] == json!(payjoin.compute_txid().to_string()))
                     .expect("payjoin in history")["payjoin"]
                     .clone()
             };
@@ -9686,7 +9756,7 @@ mod payjoin_send {
         #[test]
         fn a_replayed_original_is_refused() {
             let (mut env, id, dir, _sent) = receiver(&[80_000, 90_000]);
-            let payer = Payer::new(&[200_000]);
+            let mut payer = Payer::new(&[200_000]);
             let a = start(&mut env, &id, None);
             let b = start(&mut env, &id, None);
             assert_ne!(a["address"], b["address"], "an open link keeps its address");
@@ -9725,7 +9795,7 @@ mod payjoin_send {
             let s = start(&mut env, &id, None);
             // This wallet pays its own link.
             let original = Payer::original_from(
-                env.state.bitcoin.as_ref().unwrap(),
+                env.state.bitcoin.as_mut().unwrap(),
                 s["address"].as_str().unwrap(),
                 30_000,
             );
@@ -9747,7 +9817,7 @@ mod payjoin_send {
             let (mut env, id, dir, _sent) = receiver(&[]);
             let s = start(&mut env, &id, Some(40_000));
             assert_eq!(s["can_contribute"], json!(false));
-            let payer = Payer::new(&[100_000]);
+            let mut payer = Payer::new(&[100_000]);
             let original = payer.original(s["address"].as_str().unwrap(), 40_000);
             let (polling, events) = Payer::send(&dir, s["uri"].as_str().unwrap(), &original);
             let ids = ids(&id, &s);
@@ -9761,8 +9831,8 @@ mod payjoin_send {
             assert_eq!(sent["state"], json!("proposal_sent"), "{sent}");
             let proposal = Payer::proposal(&dir, &polling, &events);
             let tx = payer.sign(&proposal);
-            assert_eq!(tx.txid(), original.unsigned_tx.txid());
-            record(&env, &tx);
+            assert_eq!(tx.compute_txid(), original.unsigned_tx.compute_txid());
+            record(&mut env, &tx);
             let done = env.ok("payjoin_receive_step", ids);
             assert_eq!(done["state"], json!("paid_original"), "{done}");
             assert_eq!(done["reason_code"], json!("original_seen"), "{done}");
@@ -9783,7 +9853,7 @@ mod payjoin_send {
             env.ok("set_utxos_frozen", freeze(&big, true));
 
             let s = start(&mut env, &id, None);
-            let payer = Payer::new(&[200_000]);
+            let mut payer = Payer::new(&[200_000]);
             let original = payer.original(s["address"].as_str().unwrap(), 50_000);
             Payer::send(&dir, s["uri"].as_str().unwrap(), &original);
             let ids = ids(&id, &s);
@@ -9810,9 +9880,9 @@ mod payjoin_send {
             assert_eq!(s["can_contribute"], json!(true));
             // 1500 sat/vB: above the 1000 sat/vB any builder of this wallet
             // pays, so its coin would cost more than this wallet ever pays.
-            let payer = Payer::new(&[1_000_000]);
+            let mut payer = Payer::new(&[1_000_000]);
             let original = Payer::original_at(
-                &payer.wallet,
+                &mut payer.wallet,
                 s["address"].as_str().unwrap(),
                 50_000,
                 1_500.0,
@@ -9830,7 +9900,7 @@ mod payjoin_send {
                 "{r}"
             );
             assert!(r["proposal"].is_null(), "{r}");
-            let txid = original.unsigned_tx.txid().to_string();
+            let txid = original.unsigned_tx.compute_txid().to_string();
             assert_eq!(r["original_txid"], json!(txid));
 
             // Nothing signed, nothing held.
@@ -9853,7 +9923,7 @@ mod payjoin_send {
             assert_eq!(fb["txid"], json!(txid));
             let txs = sent.lock().unwrap().clone();
             assert_eq!(txs.len(), 1);
-            assert_eq!(txs[0].txid().to_string(), txid);
+            assert_eq!(txs[0].compute_txid().to_string(), txid);
             let listed = env.ok("payjoin_receive_list", json!({ "wallet_id": id }));
             assert_eq!(listed[0]["state"], json!("paid_original"), "{listed}");
         }
@@ -9861,7 +9931,7 @@ mod payjoin_send {
         /// A session at `request_ready`, its payer and the Original.
         fn ready(env: &mut TestEnv, id: &str, dir: &Directory) -> (Value, Payer, BdkPsbt) {
             let s = start(env, id, None);
-            let payer = Payer::new(&[200_000]);
+            let mut payer = Payer::new(&[200_000]);
             let original = payer.original(s["address"].as_str().unwrap(), 50_000);
             Payer::send(dir, s["uri"].as_str().unwrap(), &original);
             let r = env.ok("payjoin_receive_step", ids(id, &s));
@@ -9880,7 +9950,7 @@ mod payjoin_send {
                 serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
             let mut psbt =
                 WalletManager::psbt_from_base64(file["proposal_psbt"].as_str().unwrap()).unwrap();
-            psbt.unsigned_tx.output[0].value -= 1_000;
+            psbt.unsigned_tx.output[0].value -= Amount::from_sat(1_000);
             file["proposal_psbt"] = json!(WalletManager::psbt_to_base64(&psbt));
             std::fs::write(&path, file.to_string()).unwrap();
             no_network(&mut env);
@@ -9901,24 +9971,25 @@ mod payjoin_send {
             let (mut env, id, dir, sent) = receiver(&[80_000]);
             let (r, _payer, original) = ready(&mut env, &id, &dir);
             let ids = ids(&id, &r);
-            let coin = bdk::bitcoin::OutPoint::from_str(
+            let coin = bdk_wallet::bitcoin::OutPoint::from_str(
                 r["proposal"]["contributed"]["outpoint"].as_str().unwrap(),
             )
             .unwrap();
             // Another device with the same seed spent the coin.
-            let spend = bdk::bitcoin::Transaction {
-                version: 2,
-                lock_time: bdk::bitcoin::absolute::LockTime::ZERO,
-                input: vec![bdk::bitcoin::TxIn {
+            let spend = bdk_wallet::bitcoin::Transaction {
+                version: bdk_wallet::bitcoin::transaction::Version::TWO,
+                lock_time: bdk_wallet::bitcoin::absolute::LockTime::ZERO,
+                input: vec![bdk_wallet::bitcoin::TxIn {
                     previous_output: coin,
                     ..Default::default()
                 }],
-                output: vec![bdk::bitcoin::TxOut {
-                    value: 79_000,
-                    script_pubkey: bdk::bitcoin::ScriptBuf::new_op_return(&[]),
+                output: vec![bdk_wallet::bitcoin::TxOut {
+                    value: Amount::from_sat(79_000),
+                    script_pubkey: bdk_wallet::bitcoin::ScriptBuf::new_op_return([]),
                 }],
             };
-            record(&env, &spend);
+            let spend = signed(&env, spend);
+            record(&mut env, &spend);
             no_network(&mut env);
             let err = env.err("payjoin_receive_finish", ids.clone());
             assert!(err.starts_with("PAYJOIN_STATE: "), "{err}");
@@ -9927,7 +9998,10 @@ mod payjoin_send {
             assert_eq!(failed["reason_code"], json!("spent_elsewhere"), "{failed}");
             // The Original still pays.
             let fb = env.ok("payjoin_receive_fallback", ids);
-            assert_eq!(fb["txid"], json!(original.unsigned_tx.txid().to_string()));
+            assert_eq!(
+                fb["txid"],
+                json!(original.unsigned_tx.compute_txid().to_string())
+            );
             assert_eq!(sent.lock().unwrap().len(), 1);
         }
 
@@ -9942,9 +10016,10 @@ mod payjoin_send {
         ];
 
         fn refuse_broadcasts(env: &mut TestEnv, answer: &'static str) {
-            env.state.payjoin_broadcast = Some(Arc::new(move |_: &bdk::bitcoin::Transaction| {
-                Err(answer.to_string())
-            }));
+            env.state.payjoin_broadcast =
+                Some(Arc::new(move |_: &bdk_wallet::bitcoin::Transaction| {
+                    Err(answer.to_string())
+                }));
         }
 
         fn held(env: &mut TestEnv, id: &str) -> usize {
@@ -10023,7 +10098,7 @@ mod payjoin_send {
         fn the_payjoin_found_after_a_refusal_completes_the_session() {
             let (mut env, id, dir, _sent) = receiver(&[80_000]);
             let s = start(&mut env, &id, None);
-            let payer = Payer::new(&[200_000]);
+            let mut payer = Payer::new(&[200_000]);
             let original = payer.original(s["address"].as_str().unwrap(), 50_000);
             let (polling, events) = Payer::send(&dir, s["uri"].as_str().unwrap(), &original);
             let ids = ids(&id, &s);
@@ -10038,10 +10113,10 @@ mod payjoin_send {
             assert_eq!(f["state"], json!("failed"), "{f}");
             assert_eq!(f["reason_code"], json!("spent_elsewhere"), "{f}");
 
-            record(&env, &payjoin);
+            record(&mut env, &payjoin);
             let c = env.ok("payjoin_receive_step", ids.clone());
             assert_eq!(c["state"], json!("completed"), "{c}");
-            assert_eq!(c["txid"], json!(payjoin.txid().to_string()));
+            assert_eq!(c["txid"], json!(payjoin.compute_txid().to_string()));
             assert!(c["reason_code"].is_null() && c["reason"].is_null(), "{c}");
             assert!(env.ok("payjoin_receive_forget", ids).is_null());
         }
@@ -10050,7 +10125,7 @@ mod payjoin_send {
         fn a_session_survives_a_restart_between_step_and_finish() {
             let (mut env, id, dir, _sent) = receiver(&[80_000]);
             let s = start(&mut env, &id, None);
-            let payer = Payer::new(&[200_000]);
+            let mut payer = Payer::new(&[200_000]);
             let original = payer.original(s["address"].as_str().unwrap(), 50_000);
             let (polling, events) = Payer::send(&dir, s["uri"].as_str().unwrap(), &original);
             let ids = ids(&id, &s);
@@ -10096,7 +10171,7 @@ mod payjoin_send {
 
             // Expired with the Original in hand, before the proposal left.
             serve(&mut env, dir.clone());
-            let payer = Payer::new(&[200_000]);
+            let mut payer = Payer::new(&[200_000]);
             let original = payer.original(s["address"].as_str().unwrap(), 50_000);
             Payer::send(&dir, s["uri"].as_str().unwrap(), &original);
             let ids = ids(&id, &s);
@@ -10123,8 +10198,8 @@ mod payjoin_send {
             let fb = env.ok("payjoin_receive_fallback", ids.clone());
             let txs = sent.lock().unwrap().clone();
             assert_eq!(txs.len(), 1);
-            assert_eq!(txs[0].txid(), original.unsigned_tx.txid());
-            assert_eq!(fb["txid"], json!(txs[0].txid().to_string()));
+            assert_eq!(txs[0].compute_txid(), original.unsigned_tx.compute_txid());
+            assert_eq!(fb["txid"], json!(txs[0].compute_txid().to_string()));
             let listed = env.ok("payjoin_receive_list", json!({ "wallet_id": id }));
             let row = &listed.as_array().unwrap()[0];
             assert_eq!(row["state"], json!("paid_original"), "{row}");
@@ -10138,15 +10213,21 @@ mod payjoin_send {
         fn the_user_can_take_the_original_instead_of_the_payjoin() {
             let (mut env, id, dir, sent) = receiver(&[80_000]);
             let s = start(&mut env, &id, None);
-            let payer = Payer::new(&[200_000]);
+            let mut payer = Payer::new(&[200_000]);
             let original = payer.original(s["address"].as_str().unwrap(), 50_000);
             Payer::send(&dir, s["uri"].as_str().unwrap(), &original);
             let ids = ids(&id, &s);
             env.ok("payjoin_receive_step", ids.clone());
             env.ok("payjoin_receive_finish", ids.clone());
             let fb = env.ok("payjoin_receive_fallback", ids.clone());
-            assert_eq!(sent.lock().unwrap()[0].txid(), original.unsigned_tx.txid());
-            assert_eq!(fb["txid"], json!(original.unsigned_tx.txid().to_string()));
+            assert_eq!(
+                sent.lock().unwrap()[0].compute_txid(),
+                original.unsigned_tx.compute_txid()
+            );
+            assert_eq!(
+                fb["txid"],
+                json!(original.unsigned_tx.compute_txid().to_string())
+            );
             let listed = env.ok("payjoin_receive_list", json!({ "wallet_id": id }));
             let row = &listed.as_array().unwrap()[0];
             assert_eq!(row["state"], json!("paid_original"));

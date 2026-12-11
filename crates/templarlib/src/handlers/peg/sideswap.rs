@@ -550,8 +550,10 @@ pub(super) fn fund(
             let bytes = hex::decode(raw).map_err(|e| format!("Stored deposit: {e}"))?;
             view.broadcast_raw(&bytes).map_err(s)?;
         } else {
-            let btc = state.bitcoin.as_ref().ok_or("Bitcoin wallet not open")?;
             let holds = crate::handlers::holds::BtcHolds::of(state);
+            let names = super::chain_names(state);
+            let data_dir = state.data_dir.clone();
+            let btc = state.bitcoin.as_mut().ok_or("Bitcoin wallet not open")?;
             let amount = o.order.deposit_expected_sats;
             let mut psbt = btc
                 .create_tx_multi(
@@ -561,24 +563,18 @@ pub(super) fn fund(
                     None,
                     &holds.left_out(),
                 )
-                .map_err(|e| {
-                    super::build_failure(
-                        holds.relabel(e),
-                        &super::chain_names(state),
-                        "the deposit",
-                    )
-                })?;
+                .map_err(|e| super::build_failure(holds.relabel(e), &names, "the deposit"))?;
             if !btc.sign(&mut psbt).map_err(s)? {
                 return Err("The deposit could not be fully signed by this wallet.".into());
             }
-            let tx = psbt.extract_tx();
-            let raw = bdk::bitcoin::consensus::encode::serialize(&tx);
-            o.order.txid_deposit = Some(tx.txid().to_string());
+            let tx = psbt.extract_tx_unchecked_fee_rate();
+            let raw = bdk_wallet::bitcoin::consensus::encode::serialize(&tx);
+            o.order.txid_deposit = Some(tx.compute_txid().to_string());
             if let Some(ss) = o.sideswap.as_mut() {
                 ss.pending_deposit_tx = Some(hex::encode(&raw));
-                ss.funded_txid = Some(tx.txid().to_string());
+                ss.funded_txid = Some(tx.compute_txid().to_string());
             }
-            persist(&state.data_dir, o)?;
+            persist(&data_dir, o)?;
             btc.broadcast(tx).map_err(s)?;
         }
     } else {

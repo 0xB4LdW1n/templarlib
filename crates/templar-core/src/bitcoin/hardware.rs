@@ -19,15 +19,14 @@
 //! native path on all three operating systems, so a bug found on one is a bug
 //! found on all of them, and the platforms cannot quietly diverge.
 
-use bdk::bitcoin::psbt::PartiallySignedTransaction;
-use bdk::bitcoin::Network;
+use bdk_wallet::bitcoin::psbt::Psbt;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::RwLock;
 
 use crate::bitcoin::wallet::WalletManager;
-use crate::error::{BitcoinError, HardwareError, TemplarError};
+use crate::error::{HardwareError, TemplarError};
 
 /// Resolved HWI toolchain, installed by the embedder (wallet-ffi) instead of
 /// mutating the process environment: `std::env::set_var` is undefined
@@ -755,46 +754,13 @@ impl WalletManager {
         ))
     }
 
-    // ── Create wallet from hardware device ────────────────────────────────────
-
-    /// Import a hardware wallet: fetch its descriptors, open a BDK watch-only wallet.
-    pub fn from_hardware_wallet(
-        data_dir: &std::path::Path,
-        device: &HwDeviceInfo,
-    ) -> Result<Self, TemplarError> {
-        use bdk::Wallet;
-
-        let (recv_desc, change_desc, fp_str, model_str) =
-            Self::hw_descriptors_by_fingerprint(&device.fingerprint)?;
-
-        let db = sled::open(data_dir.join("bdk_hw_db"))
-            .map_err(|e| BitcoinError::InvalidDescriptor(format!("DB open: {e}")))?;
-        let tree = db
-            .open_tree(&fp_str)
-            .map_err(|e| BitcoinError::InvalidDescriptor(format!("DB tree: {e}")))?;
-
-        let wallet = Wallet::new(&recv_desc, Some(&change_desc), Network::Testnet, tree)
-            .map_err(|e| BitcoinError::InvalidDescriptor(e.to_string()))?;
-
-        let pub_info = Self::pub_info_from_descriptor(&recv_desc, &[]);
-        eprintln!("[hw] imported {model_str} [{fp_str}]");
-
-        Ok(Self {
-            wallet,
-            receive_descriptor: Some(recv_desc),
-            pub_info,
-            is_multisig: false,
-            backend: crate::bitcoin::wallet::BitcoinBackend::testnet_default(),
-        })
-    }
-
     // ── Sign ──────────────────────────────────────────────────────────────────
 
     /// Sign a PSBT using the hardware wallet identified by `device.fingerprint`.
     /// Returns `true` if any new signatures were added.
     pub fn sign_with_hardware_wallet(
         &self,
-        psbt: &mut PartiallySignedTransaction,
+        psbt: &mut Psbt,
         device: &HwDeviceInfo,
     ) -> Result<bool, TemplarError> {
         let psbt_b64 = Self::psbt_to_base64(psbt);

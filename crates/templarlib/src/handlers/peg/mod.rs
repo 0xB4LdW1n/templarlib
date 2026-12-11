@@ -443,7 +443,7 @@ pub fn claim(
 /// regtest` / `Bitcoin testnet`, `Liquid regtest` / `Liquid testnet`.
 pub(super) fn chain_names(state: &AppState) -> (String, String) {
     let bitcoin = match state.bitcoin_backend().network {
-        bdk::bitcoin::Network::Regtest => "Bitcoin regtest",
+        bdk_wallet::bitcoin::Network::Regtest => "Bitcoin regtest",
         _ => "Bitcoin testnet",
     };
     let liquid = if state.liquid_network.is_regtest() {
@@ -881,7 +881,7 @@ mod tests {
         let regtest = ("Bitcoin regtest".to_string(), "Liquid regtest".to_string());
 
         // Peg-in: a deposit of 100 000 sat from a wallet with no BTC.
-        let btc = templar_core::WalletManager::new_on(
+        let mut btc = templar_core::WalletManager::new_on(
             &templar_core::BitcoinBackend::regtest("tcp://127.0.0.1:1"),
             &state.data_dir,
             WORDS,

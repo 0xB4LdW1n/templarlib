@@ -205,21 +205,21 @@ pub fn open_wallet(state: &mut AppState, wallet_id: &str) -> Result<(), String> 
 /// an `Error` — silently returning Ok here let the footer go green without a
 /// Bitcoin wallet ever opening (e.g. sled lock held by another process).
 pub fn sync_bitcoin(state: &mut AppState) -> ChainSyncOutcome {
-    match &state.bitcoin {
-        Some(mgr) => match mgr.sync() {
+    if let Some(mgr) = state.bitcoin.as_mut() {
+        return match mgr.sync() {
             Ok(()) => ChainSyncOutcome::Ok,
             Err(e) => ChainSyncOutcome::Error(e.to_string()),
-        },
-        None if active_wallet_is_liquid_only(state) => ChainSyncOutcome::Skipped,
-        None => {
-            eprintln!("[templarlib] BTC sync failed — no Bitcoin wallet loaded (Sled lock held by another process?)");
-            ChainSyncOutcome::Error(
-                "Bitcoin wallet is not open — reopen the wallet (its database may be \
-                 locked by another instance)"
-                    .to_string(),
-            )
-        }
+        };
     }
+    if active_wallet_is_liquid_only(state) {
+        return ChainSyncOutcome::Skipped;
+    }
+    eprintln!("[templarlib] BTC sync failed — no Bitcoin wallet loaded");
+    ChainSyncOutcome::Error(
+        "Bitcoin wallet is not open — reopen the wallet (its database may be \
+         locked by another instance)"
+            .to_string(),
+    )
 }
 
 /// Sync Liquid wallet.

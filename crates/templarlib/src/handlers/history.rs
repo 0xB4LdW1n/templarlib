@@ -66,7 +66,7 @@ pub fn get_balance_history(state: &AppState) -> Result<BalanceHistoryDto, String
         // A failed balance read is fatal here: the whole series is anchored to
         // this number, and defaulting to 0 would draw a chart that ends at zero.
         let bal = btc.get_balance().map_err(|e| e.to_string())?;
-        current_btc = (bal.confirmed + bal.untrusted_pending + bal.trusted_pending) as i64;
+        current_btc = (bal.confirmed + bal.untrusted_pending + bal.trusted_pending).to_sat() as i64;
         // A failed tx listing is not fatal: the base absorbs the missing
         // deltas, so the wallet shows a flat line at its real balance.
         if let Ok(txs) = btc.list_transactions() {

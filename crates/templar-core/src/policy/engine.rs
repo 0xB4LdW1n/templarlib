@@ -3,7 +3,7 @@
 //! Converts a `PolicyFragment` tree into a pair of `wsh(...)` descriptors
 //! (receive + change) that BDK 0.30 can parse and use.
 
-use bdk::bitcoin::secp256k1::Secp256k1;
+use bdk_wallet::bitcoin::secp256k1::Secp256k1;
 
 use crate::error::{PolicyError, TemplarError};
 use crate::policy::fragments::{PolicyFragment, PolicyKey};
@@ -77,7 +77,7 @@ impl PolicyCompiler {
 
         // Validate with BDK 0.30
         let secp = Secp256k1::new();
-        bdk::descriptor::Descriptor::<bdk::descriptor::DescriptorPublicKey>::parse_descriptor(
+        bdk_wallet::descriptor::Descriptor::<bdk_wallet::descriptor::DescriptorPublicKey>::parse_descriptor(
             &secp, &recv_desc,
         )
         .map_err(|e| {
@@ -85,7 +85,7 @@ impl PolicyCompiler {
                 "BDK rejected receive descriptor: {e}\nDescriptor: {recv_desc}"
             ))
         })?;
-        bdk::descriptor::Descriptor::<bdk::descriptor::DescriptorPublicKey>::parse_descriptor(
+        bdk_wallet::descriptor::Descriptor::<bdk_wallet::descriptor::DescriptorPublicKey>::parse_descriptor(
             &secp,
             &change_desc,
         )
@@ -112,7 +112,7 @@ impl PolicyCompiler {
         let change_desc = format!("wpkh({})", change_key);
 
         let secp = Secp256k1::new();
-        bdk::descriptor::Descriptor::<bdk::descriptor::DescriptorPublicKey>::parse_descriptor(
+        bdk_wallet::descriptor::Descriptor::<bdk_wallet::descriptor::DescriptorPublicKey>::parse_descriptor(
             &secp, &recv_desc,
         )
         .map_err(|e| {
@@ -143,7 +143,7 @@ impl PolicyCompiler {
         let change_desc = format!("wsh(sortedmulti({},{}))", threshold, change_keys.join(","));
 
         let secp = Secp256k1::new();
-        bdk::descriptor::Descriptor::<bdk::descriptor::DescriptorPublicKey>::parse_descriptor(
+        bdk_wallet::descriptor::Descriptor::<bdk_wallet::descriptor::DescriptorPublicKey>::parse_descriptor(
             &secp, &recv_desc,
         )
         .map_err(|e| {
@@ -233,10 +233,10 @@ mod tests {
     use super::*;
     use crate::policy::fragments::PolicyFragment;
     use crate::policy::templates::PolicyTemplate;
-    use bdk::bitcoin::bip32::{DerivationPath, ExtendedPubKey};
-    use bdk::bitcoin::Network;
-    use bdk::keys::bip39::Mnemonic;
-    use bdk::keys::{DerivableKey, ExtendedKey};
+    use bdk_wallet::bitcoin::bip32::{DerivationPath, Xpub};
+    use bdk_wallet::bitcoin::NetworkKind;
+    use bdk_wallet::keys::bip39::Mnemonic;
+    use bdk_wallet::keys::{DerivableKey, ExtendedKey};
     use std::str::FromStr;
 
     fn sw_key(idx: usize) -> PolicyKey {
@@ -259,11 +259,11 @@ mod tests {
         let secp = Secp256k1::new();
         let mnemonic = Mnemonic::parse(MNEMONICS[idx]).unwrap();
         let xkey: ExtendedKey = mnemonic.into_extended_key().unwrap();
-        let xprv = xkey.into_xprv(Network::Testnet).unwrap();
+        let xprv = xkey.into_xprv(NetworkKind::Test).unwrap();
         let fp = xprv.fingerprint(&secp);
         let path = DerivationPath::from_str("m/84'/1'/0'").unwrap();
         let derived = xprv.derive_priv(&secp, &path).unwrap();
-        let xpub = ExtendedPubKey::from_priv(&secp, &derived);
+        let xpub = Xpub::from_priv(&secp, &derived);
         format!("[{}/84'/1'/0']{}", fp, xpub)
     }
 

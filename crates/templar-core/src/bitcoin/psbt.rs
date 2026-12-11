@@ -3,14 +3,15 @@
 use std::collections::HashSet;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use bdk::bitcoin::blockdata::script::Instruction;
-use bdk::bitcoin::ecdsa::Signature as EcdsaSignature;
-use bdk::bitcoin::psbt::{Input as PsbtInput, PartiallySignedTransaction};
-use bdk::bitcoin::secp256k1::{Message, Secp256k1};
-use bdk::bitcoin::sighash::{EcdsaSighashType, SighashCache};
-use bdk::bitcoin::{Address, Network, PrivateKey, TxIn, TxOut};
-use bdk::keys::bip39::Mnemonic;
-use bdk::keys::{DerivableKey, ExtendedKey};
+use bdk_wallet::bitcoin::blockdata::script::Instruction;
+use bdk_wallet::bitcoin::ecdsa::Signature as EcdsaSignature;
+use bdk_wallet::bitcoin::hashes::Hash;
+use bdk_wallet::bitcoin::psbt::{Input as PsbtInput, Psbt};
+use bdk_wallet::bitcoin::secp256k1::{Message, Secp256k1};
+use bdk_wallet::bitcoin::sighash::{EcdsaSighashType, SighashCache};
+use bdk_wallet::bitcoin::{Address, Network, NetworkKind, PrivateKey, TxIn, TxOut};
+use bdk_wallet::keys::bip39::Mnemonic;
+use bdk_wallet::keys::{DerivableKey, ExtendedKey};
 
 use crate::bitcoin::wallet::WalletManager;
 use crate::error::{BitcoinError, TemplarError};
@@ -109,7 +110,7 @@ pub struct PsbtInspectionResult {
 pub(crate) fn resolve_prevout(tx_in: &TxIn, input: &PsbtInput) -> (Option<TxOut>, UtxoStatus) {
     match (&input.non_witness_utxo, &input.witness_utxo) {
         (Some(prev_tx), witness) => {
-            if prev_tx.txid() != tx_in.previous_output.txid {
+            if prev_tx.compute_txid() != tx_in.previous_output.txid {
                 return (None, UtxoStatus::Conflicting);
             }
             let Some(out) = prev_tx.output.get(tx_in.previous_output.vout as usize) else {
@@ -131,7 +132,7 @@ pub(crate) fn resolve_prevout(tx_in: &TxIn, input: &PsbtInput) -> (Option<TxOut>
 ///
 /// Every signing route runs this before a key touches the PSBT: what the
 /// review screen showed is then exactly what the signature commits to.
-pub fn check_input_utxos(psbt: &PartiallySignedTransaction) -> Result<(), TemplarError> {
+pub fn check_input_utxos(psbt: &Psbt) -> Result<(), TemplarError> {
     for (i, (tx_in, input)) in psbt
         .unsigned_tx
         .input
@@ -196,7 +197,7 @@ pub fn inspect_psbt_on(
                 "{}:{}",
                 tx_in.previous_output.txid, tx_in.previous_output.vout
             ),
-            amount_sats: prevout.as_ref().map(|o| o.value),
+            amount_sats: prevout.as_ref().map(|o| o.value.to_sat()),
             utxo_status,
             is_mine,
         });
@@ -215,7 +216,7 @@ pub fn inspect_psbt_on(
             let address = Address::from_script(&out.script_pubkey, network)
                 .map(|a| a.to_string())
                 .unwrap_or_else(|_| "undecodable script".to_string());
-            let amount_sats = out.value;
+            let amount_sats = out.value.to_sat();
             PsbtOutputInfo {
                 address,
                 amount_sats,
@@ -250,9 +251,7 @@ pub fn inspect_psbt_on(
         .first()
         .and_then(|p| p.as_ref())
         .map(|o| &o.script_pubkey);
-    let first_is_p2wpkh = first_prevout_script
-        .map(|s| s.is_v0_p2wpkh())
-        .unwrap_or(false);
+    let first_is_p2wpkh = first_prevout_script.map(|s| s.is_p2wpkh()).unwrap_or(false);
     let sigs_required = psbt
         .inputs
         .first()
@@ -336,7 +335,7 @@ pub fn inspect_psbt_on(
     })
 }
 
-fn parse_multisig_threshold(script: &bdk::bitcoin::Script) -> Option<usize> {
+fn parse_multisig_threshold(script: &bdk_wallet::bitcoin::Script) -> Option<usize> {
     if let Some(Ok(Instruction::Op(op))) = script.instructions().next() {
         let b = op.to_u8();
         if (0x51..=0x60).contains(&b) {
@@ -359,11 +358,7 @@ impl WalletManager {
     ///
     /// In a multisig flow the coordinator collects partial PSBTs from each
     /// cosigner and combines them into a single PSBT ready for finalization.
-    pub fn merge_psbts(
-        &self,
-        base: PartiallySignedTransaction,
-        partials: Vec<PartiallySignedTransaction>,
-    ) -> Result<PartiallySignedTransaction, TemplarError> {
+    pub fn merge_psbts(&self, base: Psbt, partials: Vec<Psbt>) -> Result<Psbt, TemplarError> {
         let mut merged = base;
         for partial in partials {
             merged
@@ -377,8 +372,8 @@ impl WalletManager {
     /// from the partial signatures, making the transaction ready for broadcast.
     ///
     /// Must be called after all required signatures have been merged in.
-    pub fn finalize_psbt(&self, psbt: &mut PartiallySignedTransaction) -> Result<(), TemplarError> {
-        use bdk::SignOptions;
+    pub fn finalize_psbt(&self, psbt: &mut Psbt) -> Result<(), TemplarError> {
+        use bdk_wallet::SignOptions;
         self.wallet
             .finalize_psbt(psbt, SignOptions::default())
             .map_err(|e| BitcoinError::PsbtError(format!("Finalization failed: {e}")))?;
@@ -389,7 +384,7 @@ impl WalletManager {
     ///
     /// Returns `(signatures_present, 0)` — the required count is not embedded
     /// in the PSBT and must be retrieved from the wallet profile.
-    pub fn count_signatures(psbt: &PartiallySignedTransaction) -> (usize, usize) {
+    pub fn count_signatures(psbt: &Psbt) -> (usize, usize) {
         let total_sigs: usize = psbt
             .inputs
             .iter()
@@ -400,16 +395,16 @@ impl WalletManager {
     }
 
     /// Serializes a PSBT to base64 string.
-    pub fn psbt_to_base64(psbt: &PartiallySignedTransaction) -> String {
+    pub fn psbt_to_base64(psbt: &Psbt) -> String {
         BASE64.encode(psbt.serialize())
     }
 
     /// Deserializes a PSBT from a base64 string.
-    pub fn psbt_from_base64(encoded: &str) -> Result<PartiallySignedTransaction, TemplarError> {
+    pub fn psbt_from_base64(encoded: &str) -> Result<Psbt, TemplarError> {
         let bytes = BASE64
             .decode(encoded.trim())
             .map_err(|e| BitcoinError::PsbtError(format!("Base64 decode failed: {e}")))?;
-        PartiallySignedTransaction::deserialize(&bytes).map_err(|e| {
+        Psbt::deserialize(&bytes).map_err(|e| {
             BitcoinError::PsbtError(format!("PSBT deserialization failed: {e}")).into()
         })
     }
@@ -425,7 +420,7 @@ impl WalletManager {
     /// Returns the number of signatures added.
     pub fn sign_psbt_as_cosigner(
         mnemonic_str: &str,
-        psbt: &mut PartiallySignedTransaction,
+        psbt: &mut Psbt,
     ) -> Result<usize, TemplarError> {
         let secp = Secp256k1::new();
         let mnemonic = Mnemonic::parse(mnemonic_str)
@@ -434,7 +429,7 @@ impl WalletManager {
             .into_extended_key()
             .map_err(|e| BitcoinError::InvalidMnemonic(e.to_string()))?;
         let xprv = xkey
-            .into_xprv(Network::Testnet)
+            .into_xprv(NetworkKind::Test)
             .ok_or_else(|| BitcoinError::InvalidMnemonic("Failed to derive xprv".into()))?;
 
         let master_fp = xprv.fingerprint(&secp);
@@ -478,10 +473,9 @@ impl WalletManager {
 
             let mut cache = SighashCache::new(&psbt.unsigned_tx);
             let sighash = cache
-                .segwit_signature_hash(idx, &witness_script, value, EcdsaSighashType::All)
+                .p2wsh_signature_hash(idx, &witness_script, value, EcdsaSighashType::All)
                 .map_err(|e| BitcoinError::PsbtError(format!("Sighash error: {e}")))?;
-            let msg = Message::from_slice(sighash.as_ref())
-                .map_err(|e| BitcoinError::PsbtError(format!("Message error: {e}")))?;
+            let msg = Message::from_digest(sighash.to_byte_array());
 
             // bip32_derivation key = secp256k1::PublicKey
             // partial_sigs key    = bitcoin::PublicKey (compressed wrapper)
@@ -492,7 +486,7 @@ impl WalletManager {
                     .map_err(|e| BitcoinError::PsbtError(format!("Derivation error: {e}")))?;
 
                 // Verify derived pubkey matches what the PSBT expects
-                let derived_secp_pub = bdk::bitcoin::secp256k1::PublicKey::from_secret_key(
+                let derived_secp_pub = bdk_wallet::bitcoin::secp256k1::PublicKey::from_secret_key(
                     &secp,
                     &child_xprv.private_key,
                 );
@@ -508,8 +502,8 @@ impl WalletManager {
                 psbt.inputs[idx].partial_sigs.insert(
                     btc_pk,
                     EcdsaSignature {
-                        sig,
-                        hash_ty: EcdsaSighashType::All,
+                        signature: sig,
+                        sighash_type: EcdsaSighashType::All,
                     },
                 );
                 sigs_added += 1;
@@ -543,36 +537,36 @@ mod tests {
     /// signing must refuse it.
     #[test]
     fn conflicting_prevout_data_is_unpriced_and_refused() {
-        use bdk::bitcoin::absolute::LockTime;
-        use bdk::bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, Witness};
+        use bdk_wallet::bitcoin::absolute::LockTime;
+        use bdk_wallet::bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, Witness};
 
-        let script = ScriptBuf::new_v0_p2wpkh(&bdk::bitcoin::WPubkeyHash::from_raw_hash(
-            bdk::bitcoin::hashes::Hash::all_zeros(),
+        let script = ScriptBuf::new_p2wpkh(&bdk_wallet::bitcoin::WPubkeyHash::from_raw_hash(
+            bdk_wallet::bitcoin::hashes::Hash::all_zeros(),
         ));
         let prev = Transaction {
-            version: 2,
+            version: bdk_wallet::bitcoin::transaction::Version::TWO,
             lock_time: LockTime::ZERO,
             input: vec![],
             output: vec![TxOut {
-                value: 100_000_000,
+                value: bdk_wallet::bitcoin::Amount::from_sat(100_000_000),
                 script_pubkey: script.clone(),
             }],
         };
         let spend = Transaction {
-            version: 2,
+            version: bdk_wallet::bitcoin::transaction::Version::TWO,
             lock_time: LockTime::ZERO,
             input: vec![TxIn {
-                previous_output: OutPoint::new(prev.txid(), 0),
+                previous_output: OutPoint::new(prev.compute_txid(), 0),
                 script_sig: ScriptBuf::new(),
                 sequence: Sequence::MAX,
                 witness: Witness::new(),
             }],
             output: vec![TxOut {
-                value: 1_900_000,
+                value: bdk_wallet::bitcoin::Amount::from_sat(1_900_000),
                 script_pubkey: script.clone(),
             }],
         };
-        let mut psbt = PartiallySignedTransaction::from_unsigned_tx(spend).unwrap();
+        let mut psbt = Psbt::from_unsigned_tx(spend).unwrap();
 
         // No previous-output data at all.
         let b64 = WalletManager::psbt_to_base64(&psbt);
@@ -597,7 +591,7 @@ mod tests {
         // The real prevout plus a witness_utxo that understates it.
         psbt.inputs[0].non_witness_utxo = Some(prev.clone());
         psbt.inputs[0].witness_utxo = Some(TxOut {
-            value: 2_000_000,
+            value: bdk_wallet::bitcoin::Amount::from_sat(2_000_000),
             script_pubkey: script.clone(),
         });
         let b64 = WalletManager::psbt_to_base64(&psbt);

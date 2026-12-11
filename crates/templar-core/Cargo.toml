@@ -7,14 +7,21 @@ publish = false
 edition = "2021"
 
 [dependencies]
-# NOTE: "hardware-signer" feature removed — it pulls rust-hwi → pyo3 → a build-time
-# Python interpreter dependency we don't need. Hardware signing in this app goes through
-# templar-core's CLI-based hardware.rs (shells out to the `hwi` binary), not bdk's HWISigner.
-bdk        = { version = "0.30", features = ["all-keys", "electrum", "sled"] }
+# The Bitcoin wallet: descriptors, coin selection, signing, the chain state
+# of each wallet in its own SQLite file (`rusqlite`, SQLite built in), and
+# BIP 39 keys (`all-keys`). Hardware signing goes through `bitcoin::device`
+# and `hardware.rs`, not BDK's signers.
+bdk_wallet   = { version = "3.2", features = ["all-keys", "rusqlite"] }
+# Bitcoin sync and broadcast over the Electrum client below (same version,
+# same rustls/ring TLS stack as Liquid).
+bdk_electrum = { version = "0.24", default-features = false, features = ["use-rustls-ring"] }
 serde      = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror  = "1.0"
 getrandom  = "0.2"
+# Read-only, for one release: the last address index each wallet showed,
+# from the databases engine 0.5 and older kept (`bitcoin::store`). Remove
+# with that migration.
 sled       = "0.34"
 base64     = "0.22"
 ur         = "0.4"
@@ -41,10 +48,6 @@ serialport = { version = "4.9", optional = true }
 # `linux-static-hidraw` feature, which would change the HID backend for the
 # whole workspace on Linux.
 ledger_bitcoin_client = { version = "0.6", default-features = false, features = ["paranoid_client"], optional = true }
-# Speaks the same `bitcoin` version as ledger_bitcoin_client (0.32) — the
-# workspace already builds both 0.30 (BDK) and 0.32 (Elements), and the two
-# never meet: this module's boundary is base64 PSBTs and descriptor strings.
-bitcoin_032 = { package = "bitcoin", version = "0.32", optional = true }
 # Jade's Bitcoin dialect rides on lwk_jade's serial transport through its
 # `generic()` escape hatch, which takes raw CBOR.
 serde_cbor = { version = "0.11", optional = true }
@@ -73,9 +76,9 @@ lwk_common  = "0.20"
 # default-features off: they pull docker-based test infrastructure.
 lwk_jade    = { version = "0.20", default-features = false, features = ["serial"], optional = true }
 
-# LiquiDEX engine: raw Electrum calls (prevout fetch / unspent checks) and
-# blinding-factor sampling. Same electrum-client build LWK already uses
-# (rustls, no openssl) — both crates are already in Cargo.lock.
+# LiquiDEX engine and the Bitcoin genesis/prevout lookups: raw Electrum
+# calls. Same electrum-client build LWK and bdk_electrum use (rustls with
+# ring, no openssl).
 electrum-client = { version = "0.25", default-features = false, features = ["use-rustls-ring", "proxy"] }
 # SideSwap's peg API is JSON-RPC over a WebSocket (blocking, bounded, rustls
 # with the ring provider and webpki roots the tree already carries).
@@ -86,8 +89,8 @@ rand            = "0.8"
 # Payjoin send (BIP 78 v1, BIP 77 v2): URI parsing, the sender state
 # machines, OHTTP/HPKE encapsulation and the proposal checklist. `io` stays
 # off: the HTTP round goes through this crate's own blocking client
-# (`http.rs`), so no async runtime enters the engine. Its rust-bitcoin 0.32
-# meets BDK's 0.30 only as base64 PSBTs and consensus bytes.
+# (`http.rs`), so no async runtime enters the engine. Same rust-bitcoin 0.32
+# as BDK, so its PSBTs and transactions need no conversion.
 payjoin = { version = "1.3.0", default-features = false, features = ["v1", "v2"], optional = true }
 
 [dev-dependencies]
@@ -112,7 +115,6 @@ hardware = [
     "dep:hidapi",
     "dep:serialport",
     "dep:ledger_bitcoin_client",
-    "dep:bitcoin_032",
     "dep:serde_cbor",
     "dep:lwk_jade",
     "lwk_jade/sync",

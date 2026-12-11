@@ -1,10 +1,10 @@
 //! Key derivation utilities: SLIP-0077 blinding keys, xpub encoding, Liquid descriptor derivation.
 
-use bdk::bitcoin::bip32::{DerivationPath, ExtendedPrivKey, ExtendedPubKey};
-use bdk::bitcoin::secp256k1::Secp256k1;
-use bdk::bitcoin::Network;
-use bdk::keys::bip39::Mnemonic;
-use bdk::keys::{DerivableKey, ExtendedKey};
+use bdk_wallet::bitcoin::bip32::{DerivationPath, Xpriv, Xpub};
+use bdk_wallet::bitcoin::secp256k1::Secp256k1;
+use bdk_wallet::bitcoin::NetworkKind;
+use bdk_wallet::keys::bip39::Mnemonic;
+use bdk_wallet::keys::{DerivableKey, ExtendedKey};
 use std::str::FromStr;
 
 use crate::error::{BitcoinError, TemplarError};
@@ -52,7 +52,7 @@ pub struct WalletPubInfo {
 /// Deterministic from seed — same seed always produces the same blinding key.
 /// Compatible with Jade, Blockstream Green, Sparrow + Liquid plugin.
 pub fn slip77_blinding_key(seed: &[u8]) -> String {
-    use bdk::bitcoin::hashes::{hmac, sha512, Hash, HashEngine};
+    use bdk_wallet::bitcoin::hashes::{hmac, sha512, Hash, HashEngine};
     let label = b"Symmetric key seed";
     let mut engine = hmac::HmacEngine::<sha512::Hash>::new(label);
     engine.input(seed);
@@ -121,8 +121,8 @@ pub fn public_descriptor(descriptor: &str) -> String {
                 j += 1;
             }
             let token: String = chars[start..j].iter().collect();
-            match ExtendedPrivKey::from_str(&token) {
-                Ok(xprv) => out.push_str(&ExtendedPubKey::from_priv(&secp, &xprv).to_string()),
+            match Xpriv::from_str(&token) {
+                Ok(xprv) => out.push_str(&Xpub::from_priv(&secp, &xprv).to_string()),
                 Err(_) => out.push_str(&token), // not a real key — leave as-is
             }
             i = j;
@@ -164,7 +164,7 @@ pub fn generate_mnemonic_phrase(word_count: usize) -> Result<String, TemplarErro
 /// `[fingerprint/48'/1'/0'/2']tpub...` expected by `MultisigSetupInfo`,
 /// compatible with Sparrow/Coldcard cosigner exports.
 pub fn keyorigin_xpub_bip48(mnemonic_str: &str) -> Result<String, TemplarError> {
-    let network = Network::Testnet;
+    let network = NetworkKind::Test;
     let secp = Secp256k1::new();
 
     let mnemonic =
@@ -183,7 +183,7 @@ pub fn keyorigin_xpub_bip48(mnemonic_str: &str) -> Result<String, TemplarError> 
     let xprv_ms = xprv_root
         .derive_priv(&secp, &path)
         .map_err(|e| BitcoinError::InvalidDescriptor(format!("BIP48 derivation failed: {e}")))?;
-    let xpub_ms = ExtendedPubKey::from_priv(&secp, &xprv_ms);
+    let xpub_ms = Xpub::from_priv(&secp, &xprv_ms);
 
     Ok(format!("[{}/48'/1'/0'/2']{}", master_fp, xpub_ms))
 }
@@ -194,7 +194,7 @@ pub fn keyorigin_xpub_bip48(mnemonic_str: &str) -> Result<String, TemplarError> 
 /// Standalone and cheap — used to show a wallet's public identity in the
 /// picker without opening (and locking) its BDK database.
 pub fn account_xpub_bip84(mnemonic_str: &str) -> Result<(String, String), TemplarError> {
-    let network = Network::Testnet;
+    let network = NetworkKind::Test;
     let secp = Secp256k1::new();
 
     let mnemonic =
@@ -213,7 +213,7 @@ pub fn account_xpub_bip84(mnemonic_str: &str) -> Result<(String, String), Templa
     let xprv_acct = xprv_root
         .derive_priv(&secp, &path)
         .map_err(|e| BitcoinError::InvalidDescriptor(format!("BIP84 derivation failed: {e}")))?;
-    let xpub_acct = ExtendedPubKey::from_priv(&secp, &xprv_acct);
+    let xpub_acct = Xpub::from_priv(&secp, &xprv_acct);
 
     Ok((master_fp, xpub_acct.to_string()))
 }
@@ -224,7 +224,7 @@ pub fn account_xpub_bip84(mnemonic_str: &str) -> Result<(String, String), Templa
 /// every coin derived from it. Standalone function; does not require a
 /// `WalletManager`. Testnet => the string is `tprv…`.
 pub fn master_xprv(mnemonic_str: &str) -> Result<String, TemplarError> {
-    let network = Network::Testnet;
+    let network = NetworkKind::Test;
     let mnemonic =
         Mnemonic::parse(mnemonic_str).map_err(|e| BitcoinError::InvalidMnemonic(e.to_string()))?;
     let xkey: ExtendedKey = mnemonic
@@ -245,7 +245,7 @@ pub fn master_xprv(mnemonic_str: &str) -> Result<String, TemplarError> {
 /// 3. Computes SLIP-0077 blinding key from seed
 /// 4. Assembles CT descriptor: `ct(slip77(KEY), elwpkh([FP/84'/1776'/0']XPUB/<0;1>/*))`
 pub fn derive_liquid_descriptor(mnemonic_str: &str) -> Result<LiquidDerivationInfo, TemplarError> {
-    let network = Network::Testnet;
+    let network = NetworkKind::Test;
     let secp = Secp256k1::new();
 
     let mnemonic =
@@ -265,7 +265,7 @@ pub fn derive_liquid_descriptor(mnemonic_str: &str) -> Result<LiquidDerivationIn
     let xprv_liquid = xprv_root
         .derive_priv(&secp, &liquid_path)
         .map_err(|e| BitcoinError::InvalidDescriptor(format!("Liquid derivation failed: {e}")))?;
-    let xpub_liquid = ExtendedPubKey::from_priv(&secp, &xprv_liquid);
+    let xpub_liquid = Xpub::from_priv(&secp, &xprv_liquid);
 
     let seed_bytes = mnemonic.to_seed("");
     let blinding_hex = slip77_blinding_key(&seed_bytes);
@@ -353,11 +353,11 @@ mod tests {
         // Derive a real tpub first
         let mnemonic = Mnemonic::parse(TEST_MNEMONIC).unwrap();
         let xkey: ExtendedKey = mnemonic.into_extended_key().unwrap();
-        let xprv = xkey.into_xprv(Network::Testnet).unwrap();
+        let xprv = xkey.into_xprv(NetworkKind::Test).unwrap();
         let secp = Secp256k1::new();
         let path = DerivationPath::from_str("m/84'/1'/0'").unwrap();
         let derived = xprv.derive_priv(&secp, &path).unwrap();
-        let xpub = ExtendedPubKey::from_priv(&secp, &derived);
+        let xpub = Xpub::from_priv(&secp, &derived);
         let tpub_str = xpub.to_string();
 
         let vpub = xpub_to_vpub_testnet(&tpub_str);

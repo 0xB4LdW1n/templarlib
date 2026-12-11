@@ -763,9 +763,9 @@ pub fn delete_wallet(state: &mut AppState, wallet_id: &str) -> Result<(), String
     ensure_unlocked(state)?;
     let removed = state.registry.find(wallet_id).cloned();
 
-    // If the wallet being deleted is currently open, close it first — sled
-    // keeps its directory locked while open, and removing files under a live
-    // handle fails on Windows.
+    // If the wallet being deleted is currently open, close it first — its
+    // database stays open with it, and removing files under a live handle
+    // fails on Windows.
     if state.active_wallet_id.as_deref() == Some(wallet_id) {
         state.bitcoin = None;
         state.liquid = None;
@@ -779,7 +779,7 @@ pub fn delete_wallet(state: &mut AppState, wallet_id: &str) -> Result<(), String
     state.save_registry()?;
 
     // Best-effort cleanup after the registry write succeeded: the entry is
-    // gone either way, and a leftover sled dir is only a cache.
+    // gone either way, and a leftover database holds no key.
     if removed.is_some()
         && !wallet_id.is_empty()
         && wallet_id
@@ -800,33 +800,42 @@ pub fn delete_wallet(state: &mut AppState, wallet_id: &str) -> Result<(), String
         }
     }
     if let Some(entry) = removed {
-        if let Some(dir) = bdk_db_dir(&state.data_dir, &entry) {
-            if state
+        if let Some(names) = bdk_db_names(&state.data_dir, &entry) {
+            let others: Vec<BdkDbNames> = state
                 .registry
                 .wallets
                 .iter()
-                .any(|w| bdk_db_dir(&state.data_dir, w).as_deref() == Some(&dir))
-            {
-                // Another registered wallet resolves to the same directory
-                // (a multisig from before databases were keyed by id, sharing
-                // its name and threshold with a newer one that has not been
-                // opened yet) — deleting it would destroy a live cache.
-                eprintln!("[delete_wallet] keeping shared BDK db dir {dir}");
-            } else {
-                // The testnet database and its Bitcoin regtest twin
-                // (`BitcoinBackend::data_root`).
-                for root in [
-                    state.data_dir.clone(),
-                    templar_core::BitcoinBackend::regtest("").data_root(&state.data_dir),
-                ] {
-                    let path = root.join(&dir);
-                    match std::fs::remove_dir_all(&path) {
-                        Ok(()) => eprintln!("[delete_wallet] removed {}", path.display()),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => {
-                            eprintln!("[delete_wallet] could not remove {}: {e}", path.display())
-                        }
+                .filter_map(|w| bdk_db_names(&state.data_dir, w))
+                .collect();
+            // Another registered wallet may resolve to the same name (two
+            // entries of one recovery phrase; a multisig from before
+            // databases were keyed by id, sharing its name and threshold with
+            // a newer one) — deleting it would destroy a live wallet's data.
+            let store_shared = others.iter().any(|o| o.store == names.store);
+            let sled_shared = others.iter().any(|o| o.sled == names.sled);
+            if store_shared {
+                eprintln!(
+                    "[delete_wallet] keeping shared BDK database {}",
+                    names.store
+                );
+            }
+            if sled_shared {
+                eprintln!("[delete_wallet] keeping shared BDK db dir {}", names.sled);
+            }
+            // The testnet database and its Bitcoin regtest twin
+            // (`BitcoinBackend::data_root`).
+            for root in [
+                state.data_dir.clone(),
+                templar_core::BitcoinBackend::regtest("").data_root(&state.data_dir),
+            ] {
+                if !store_shared {
+                    for path in WalletManager::store_files(&root.join(&names.store)) {
+                        remove_quietly(&path, std::fs::remove_file(&path));
                     }
+                }
+                if !sled_shared {
+                    let path = root.join(&names.sled);
+                    remove_quietly(&path, std::fs::remove_dir_all(&path));
                 }
             }
         }
@@ -834,38 +843,61 @@ pub fn delete_wallet(state: &mut AppState, wallet_id: &str) -> Result<(), String
     Ok(())
 }
 
-/// Directory name (under `data_dir`) of the BDK sled database this wallet
-/// owns, mirroring exactly how the open paths build it:
+/// Logs what a best-effort removal did; a path already gone is fine.
+fn remove_quietly(path: &Path, result: std::io::Result<()>) {
+    match result {
+        Ok(()) => eprintln!("[delete_wallet] removed {}", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => eprintln!("[delete_wallet] could not remove {}: {e}", path.display()),
+    }
+}
+
+/// Where a wallet's Bitcoin data lives under `data_dir`, mirroring exactly
+/// how the open paths build it.
+struct BdkDbNames {
+    /// The base of its SQLite database (`WalletManager::store_files`).
+    store: String,
+    /// The sled directory an engine before 0.6 kept it in, read once for
+    /// its address indexes.
+    sled: String,
+}
+
 /// - Software → `bdk_sw_<master fingerprint>` (`WalletManager::new`)
 /// - Hardware/watch-only/air-gap → `bdk_hw_<wallet id>` (`open_wallet`'s
-///   `from_descriptors` db key); Liquid-only `ct(...)` entries never open a
-///   BDK database, and the legacy shared `bdk_hw_db` is never returned.
-/// - Multisig → `bdk_ms_<wallet id>` once the wallet has one, else the
-///   name-keyed directory older builds gave it (`from_multisig_profile`)
+///   `from_descriptors` db key); Liquid-only `ct(...)` entries have no
+///   Bitcoin database, and the legacy shared `bdk_hw_db` is never returned.
+/// - Multisig → `bdk_ms_<wallet id>`; its old sled directory is that one
+///   once the wallet had it, else the name-keyed one older builds gave it
+///   (`from_multisig_profile`)
 /// - Policy → `bdk_<profile key>`
-fn bdk_db_dir(data_dir: &Path, entry: &WalletEntry) -> Option<String> {
+fn bdk_db_names(data_dir: &Path, entry: &WalletEntry) -> Option<BdkDbNames> {
+    let same = |name: String| BdkDbNames {
+        store: name.clone(),
+        sled: name,
+    };
     match &entry.profile {
         WalletProfile::Software { mnemonic } => account_xpub_bip84(mnemonic)
             .ok()
-            .map(|(fp, _)| format!("bdk_sw_{fp}")),
+            .map(|(fp, _)| same(format!("bdk_sw_{fp}"))),
         WalletProfile::HardwareWallet {
             receive_descriptor, ..
         } => {
             if receive_descriptor.trim_start().starts_with("ct(") {
                 None
             } else {
-                Some(format!("bdk_hw_{}", entry.id))
+                Some(same(format!("bdk_hw_{}", entry.id)))
             }
         }
         WalletProfile::Multisig { .. } => {
             let own = WalletManager::multisig_db_dir(&entry.id);
-            Some(if data_dir.join(&own).exists() {
-                own
+            let sled = if data_dir.join(&own).exists() {
+                own.clone()
             } else {
                 WalletManager::legacy_multisig_db_dir(&entry.profile)
-            })
+            };
+            Some(BdkDbNames { store: own, sled })
         }
-        WalletProfile::Policy { .. } => Some(format!("bdk_{}", entry.profile.key())),
+        WalletProfile::Policy { .. } => Some(same(format!("bdk_{}", entry.profile.key()))),
     }
 }
 

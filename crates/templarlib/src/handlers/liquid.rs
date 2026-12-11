@@ -1125,7 +1125,7 @@ mod tests {
         let contract = lwk_wollet::Contract::builder()
             .entity(lwk_wollet::Entity::Domain(REGTEST_ISSUER_DOMAIN.into()))
             .issuer_pubkey({
-                use bdk::bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
+                use bdk_wallet::bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
                 let secret = SecretKey::from_slice(&[7; 32]).unwrap();
                 PublicKey::from_secret_key(&Secp256k1::new(), &secret)
                     .serialize()
