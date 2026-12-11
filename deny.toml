@@ -8,21 +8,8 @@ version = 2
 # Unmaintained crates fail the check only when this workspace depends on them
 # directly; transitive ones are the upstream crates' call.
 unmaintained = "workspace"
-# Advisories against the old TLS stack that BDK 0.30 pins through its
-# Electrum client (electrum-client 0.18 -> rustls 0.21, webpki 0.22,
-# webpki-roots 0.22). None has a fixed release on that line: they go away
-# only with a BDK upgrade, which is tracked in SECURITY.md. The modern stack
-# reqwest and LWK's Electrum client use (rustls 0.23, rustls-webpki 0.103,
-# webpki-roots 1.x) is kept on fixed versions by Cargo.lock. Remove an entry
-# as soon as its crate leaves the graph.
 ignore = [
-    { id = "RUSTSEC-2026-0346", reason = "rustls 0.21 via bdk 0.30 -> electrum-client 0.18; no fix on that line" },
-    { id = "RUSTSEC-2026-0349", reason = "rustls 0.21 via bdk 0.30 -> electrum-client 0.18; no fix on that line" },
-    { id = "RUSTSEC-2026-0098", reason = "rustls-webpki 0.101 via bdk 0.30 -> electrum-client 0.18; no fix on that line" },
-    { id = "RUSTSEC-2026-0099", reason = "rustls-webpki 0.101 via bdk 0.30 -> electrum-client 0.18; no fix on that line" },
-    { id = "RUSTSEC-2026-0104", reason = "rustls-webpki 0.101 via bdk 0.30 -> electrum-client 0.18; no fix on that line" },
-    { id = "RUSTSEC-2026-0382", reason = "rustls-webpki 0.101 via bdk 0.30 -> electrum-client 0.18; no fix on that line" },
-    { id = "RUSTSEC-2026-0381", reason = "webpki-roots 0.22 via bdk 0.30 -> electrum-client 0.18; fixed only in 1.x" },
+    { id = "RUSTSEC-2026-0459", reason = "SQLite before 3.54 bundled by libsqlite3-sys 0.28 via bdk_chain 0.23 -> rusqlite 0.31 (the wallet database); reachable only through a crafted -wal file beside a database, and the engine removes -wal/-shm before it opens one (bitcoin/store.rs). Remove when bdk_chain moves to rusqlite >= 0.41" },
     { id = "RUSTSEC-2021-0127", reason = "serde_cbor is unmaintained; used only for Jade's CBOR dialect behind the `hardware` feature" },
     { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1 via lwk_wollet 0.20 -> age; the affected AVX-512 (IFMA) backend builds only on nightly (cfg nightly + simd backend), releases use stable; fixed only in 5.1, goes with an LWK upgrade" },
 ]
@@ -44,13 +31,6 @@ allow = [
     "CDLA-Permissive-2.0",
     "MITNFA",
 ]
-
-# webpki 0.22 (pinned by bdk 0.30's Electrum client) ships no `license` field;
-# its LICENSE file is the ISC text with a preamble.
-[[licenses.clarify]]
-crate = "webpki"
-expression = "ISC"
-license-files = [{ path = "LICENSE", hash = 0x001c7e6c }]
 
 [bans]
 multiple-versions = "allow"
