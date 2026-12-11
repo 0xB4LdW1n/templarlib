@@ -60,7 +60,7 @@ pub fn liquid_descriptor_from_wpkh(btc_recv_desc: &str) -> Result<String, Templa
 }
 
 /// Normalizes raw watch-only input into a `(receive, change)` descriptor pair
-/// that BDK 0.30 accepts, then validates the pair against a throwaway
+/// that BDK accepts, then validates the pair against a throwaway
 /// in-memory wallet so malformed input fails at creation time — not silently
 /// at the next open.
 ///

@@ -80,8 +80,8 @@ pub fn open_wallet(state: &mut AppState, wallet_id: &str) -> Result<(), String> 
                 change_descriptor,
                 // Key the BDK db by the unique wallet id, not the device fingerprint.
                 // Two wallets on one device (or a deleted-then-recreated wallet) share a
-                // fingerprint; keying by it makes them collide on one sled db, which BDK
-                // rejects when the stored descriptor differs from the new one.
+                // fingerprint; keying by it makes them collide on one database, which
+                // BDK rejects when the stored descriptor differs from the new one.
                 &format!("hw_{}", wallet_id),
             )
             .map_err(|e| e.to_string()),

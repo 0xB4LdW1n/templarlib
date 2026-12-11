@@ -62,11 +62,13 @@ client and therefore the TLS stack (see [SECURITY.md](SECURITY.md)).
 
 Opening a wallet, deriving addresses, inspecting and signing PSBTs / PSETs
 must work with no network. Electrum and Elements RPC clients are built only
-in the sync and broadcast paths (`make_electrum_blockchain` in
-`bitcoin/wallet.rs`, `LiquidChain` in `liquid/chain.rs`), never in a wallet
-constructor. The Electrum clients carry a socket timeout (5 s on Bitcoin,
-8 s on Liquid); a new network client needs one too, because a stalled
-server would otherwise hold the engine mutex, and every host call, forever.
+in the sync and broadcast paths (`make_electrum_client` in
+`bitcoin/wallet.rs`, used by `BitcoinSyncRequest::fetch` and the broadcast;
+`LiquidChain` in `liquid/chain.rs`), never in a wallet constructor. The
+Electrum clients carry a socket timeout (5 s on Bitcoin, 8 s on Liquid); a
+new network client needs one too, because a stalled server would otherwise
+hold the engine mutex, and every host call, forever (or, for the Bitcoin
+sync's unlocked round, keep the sync from ever finishing).
 
 ## 4. The vault
 

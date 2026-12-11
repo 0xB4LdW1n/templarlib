@@ -14,9 +14,6 @@
 //! - [`check_proposal`]: what a receiver's proposal must pass on top of the
 //!   crate's BIP 78 checklist before this wallet signs it.
 //!
-//! The crate speaks rust-bitcoin 0.32, BDK 0.30 speaks 0.30: the two meet
-//! only as base64 PSBTs ([`to_payjoin_psbt`], [`from_payjoin_psbt`]).
-//!
 //! What a session must remember between rounds is a [`Protocol`]: the v1
 //! sender, or the v2 event log. It holds the signed Original PSBT and, for
 //! v2, the HPKE key that decrypts the receiver's reply; no wallet secret.

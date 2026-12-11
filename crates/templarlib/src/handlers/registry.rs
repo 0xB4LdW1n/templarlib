@@ -68,7 +68,7 @@ pub fn list_wallets(state: &AppState) -> Result<Vec<WalletSummaryDto>, String> {
 }
 
 /// Public identity of a wallet, for the picker. Read from the registry only —
-/// no BDK database is opened (that would take the sled lock on every wallet).
+/// no BDK database is opened (that would read every wallet's database).
 #[derive(Default)]
 struct KeyIdentity {
     fingerprint: Option<String>,

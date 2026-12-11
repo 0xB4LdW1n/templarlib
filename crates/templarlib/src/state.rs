@@ -235,9 +235,9 @@ impl AppState {
 
     fn new_with_data_dir(data_dir_override: Option<PathBuf>) -> Self {
         // TEMPLAR_DATA_DIR overrides the data directory. Each running
-        // instance with a distinct value gets its own registry + sled dbs, so
-        // several can run at once without fighting over sled's single-process
-        // lock. Unset = default behavior.
+        // instance with a distinct value gets its own registry and wallet
+        // databases, so several can run at once without fighting over one
+        // data directory's instance lock. Unset = default behavior.
         // A directory injected by the host through `wallet_set_data_dir`
         // (Android: the app-private support dir) wins over the environment.
         let env_override = data_dir_override
@@ -540,7 +540,7 @@ impl AppState {
         if have == want {
             return false;
         }
-        // An open regtest wallet holds those caches (and its sled lock).
+        // An open regtest wallet holds those caches (and its database).
         if self.liquid_network.is_regtest() && self.active_wallet_id.is_some() {
             self.close_active_wallet();
         }

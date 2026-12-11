@@ -785,8 +785,8 @@ pub fn get_wallet_info(state: &AppState, wallet_id: &str) -> Result<WalletInfoDt
                         vec![],
                     )
                 } else {
-                    // BDK manager not open (e.g. sled DB locked by another
-                    // instance) — fingerprint, xpub, and descriptor are pure
+                    // BDK manager not open (e.g. its database could not be
+                    // opened) — fingerprint, xpub, and descriptor are pure
                     // BIP32 derivations from the registry mnemonic, so show
                     // them anyway instead of blank fields. Parse through
                     // pub_info_from_descriptor so the payload has the same
@@ -1484,8 +1484,8 @@ pub fn sign_psbt_handler(
             // singlesig P2WPKH path — a normal send or a consolidation — which
             // sign_psbt_as_cosigner alone cannot handle (it needs a
             // witness_script, present only on P2WSH inputs). Reuse the open
-            // manager when this is the active wallet; its sled DB is
-            // exclusively locked and must not be opened twice.
+            // manager when this is the active wallet rather than open its
+            // database a second time.
             match (&state.active_wallet_id, &state.bitcoin) {
                 (Some(active), Some(mgr)) if active == wallet_id => {
                     mgr.sign_no_finalize(&mut psbt).map_err(|e| e.to_string())?;
@@ -1529,7 +1529,7 @@ pub fn sign_psbt_handler(
             }
             let (sigs_before, _) = WalletManager::count_signatures(&psbt);
             // Reuse the already-open manager when this is the active wallet
-            // (its sled DB is exclusively locked); otherwise open on the side.
+            // (not its database a second time); otherwise open on the side.
             match (&state.active_wallet_id, &state.bitcoin) {
                 (Some(active), Some(mgr)) if active == wallet_id => {
                     mgr.sign_no_finalize(&mut psbt).map_err(|e| e.to_string())?;

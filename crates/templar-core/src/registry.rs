@@ -312,7 +312,7 @@ pub enum WalletProfile {
     /// Miniscript policy wallet with complex spending conditions.
     ///
     /// Created via the policy engine (templates or custom builder).
-    /// Descriptors are `wsh(miniscript)` validated by BDK 0.30.
+    /// Descriptors are `wsh(miniscript)` validated by BDK.
     Policy {
         /// Template used to create this policy (e.g. "Inheritance", "Recovery").
         template_name: String,
@@ -393,7 +393,8 @@ impl WalletProfile {
         }
     }
 
-    /// Unique key for the sled database.
+    /// A key for the profile, unique per kind and identity; a policy
+    /// wallet's database is named `bdk_<key>`.
     pub fn db_key(&self) -> String {
         match self {
             WalletProfile::Software { .. } => "software".to_string(),

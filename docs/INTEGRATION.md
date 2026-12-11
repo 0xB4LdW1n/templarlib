@@ -172,11 +172,13 @@ leaves the engine usable.
 ## 6. Threading
 
 `TemplarLib` is `Send + Sync`. Share it behind an `Arc`; calls from any
-thread are serialized on one internal mutex (BDK 0.30 is not thread-safe),
-so they never run concurrently.
+thread are serialized on one internal mutex (the wallets, the registry and
+the session files change together), so they never run concurrently.
 
-- A sync, a broadcast or a hardware prompt holds the engine until it ends;
-  every other call waits. Electrum clients time out after a few seconds,
+- A broadcast, a Liquid sync or a hardware prompt holds the engine until
+  it ends; every other call waits. Three calls let go of it while they
+  wait on the network: `payjoin_step`, `payjoin_receive_step` and the
+  Bitcoin half of `sync_wallet` ([ARCHITECTURE.md](ARCHITECTURE.md#bitcoin-sync-and-the-lock)). Electrum clients time out after a few seconds,
   but a device waiting for a button press does not. Do not call the engine
   from a UI thread or an async executor thread; use a dedicated worker
   thread or `spawn_blocking`.

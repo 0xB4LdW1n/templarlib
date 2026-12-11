@@ -213,23 +213,18 @@ informational warnings about unmaintained or unsound crates deeper in the
 graph; those do not fail CI, and `cargo deny` fails on an unmaintained
 crate only when this workspace depends on it directly.
 
-**Old TLS stack pinned by the Bitcoin Electrum client.** BDK 0.30 pulls
-`electrum-client` 0.18 (rustls 0.21, rustls-webpki 0.101, webpki-roots
-0.22), and that line has no fixed release. This stack is used only for
-Electrum connections to the configured Bitcoin servers. LWK 0.20, and
-`templar-core` in step with it, use `electrum-client` 0.25 on the same
-rustls 0.23, rustls-webpki 0.103 and webpki-roots 1.x as every other HTTPS
-client (reqwest), kept on fixed versions by `Cargo.lock`.
+**SQLite bundled by the wallet database.** `bdk_wallet` 3 keeps each
+Bitcoin wallet in a SQLite file through `bdk_chain` 0.23, which pins
+`rusqlite` 0.31 and so `libsqlite3-sys` 0.28, bundling SQLite 3.45. The fix
+(SQLite 3.54) is only in `rusqlite` 0.41 and later; no `bdk_chain` release
+uses it yet. The flaw needs a crafted write-ahead log (`-wal`) beside a
+database the process opens. The engine never puts a wallet database in WAL
+mode, and it removes any `-wal` or `-shm` file beside one before opening it
+(`bitcoin/store.rs`), so such a file never reaches SQLite.
 
 | Advisory | Crate | Issue | Removed by |
 |---|---|---|---|
-| RUSTSEC-2026-0346 | rustls 0.21 | `Debug` output of client session values exposes TLS secrets | BDK upgrade off `electrum-client` 0.18 |
-| RUSTSEC-2026-0349 | rustls 0.21 | an unauthenticated ServerHello can downgrade later connections to classical key exchange | BDK upgrade off `electrum-client` 0.18 |
-| RUSTSEC-2026-0098 | rustls-webpki 0.101 | name constraints for URI names incorrectly accepted | BDK upgrade off `electrum-client` 0.18 |
-| RUSTSEC-2026-0099 | rustls-webpki 0.101 | name constraints accepted for certificates asserting a wildcard name | BDK upgrade off `electrum-client` 0.18 |
-| RUSTSEC-2026-0104 | rustls-webpki 0.101 | reachable panic in certificate revocation list parsing | BDK upgrade off `electrum-client` 0.18 |
-| RUSTSEC-2026-0382 | rustls-webpki 0.101 | certificate verification may accept distrusted intermediates | BDK upgrade off `electrum-client` 0.18 |
-| RUSTSEC-2026-0381 | webpki-roots 0.22 | bundled roots allow trust in distrusted emSign intermediates | BDK upgrade off `electrum-client` 0.18 |
+| RUSTSEC-2026-0459 | libsqlite3-sys 0.28 | SQLite before 3.54 can return uninitialized page-cache memory when a database is opened with a crafted `-wal` file | `bdk_chain` moving to `rusqlite` 0.41 or later |
 
 **Unmaintained crate.**
 
@@ -238,6 +233,11 @@ client (reqwest), kept on fixed versions by `Cargo.lock`.
 | RUSTSEC-2021-0127 | serde_cbor 0.11 | unmaintained (informational) | `templar-core`'s Jade dialect and `lwk_jade` both moving to a maintained CBOR crate. Only in builds with the `hardware` feature. |
 
 The upgrades that remove them are tracked here. BDK and LWK upgrades are
-deliberate projects ([CLAUDE.md](CLAUDE.md) §1–2): the BDK major changes
-the wallet API and the sync model, and the LWK version must move together
-with the Templar Protocol server. No date is set.
+deliberate projects ([CLAUDE.md](CLAUDE.md) §1–2): the LWK version must
+move together with the Templar Protocol server. No date is set.
+
+The move from BDK 0.30 to `bdk_wallet` 3 (engine 0.6.0) took out the old TLS
+stack BDK 0.30's Electrum client pinned (`electrum-client` 0.18, rustls
+0.21, rustls-webpki 0.101, webpki-roots 0.22) and its seven advisories:
+every Electrum and HTTPS client now runs on one rustls 0.23,
+rustls-webpki 0.103 and webpki-roots 1.x.

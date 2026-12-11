@@ -7,7 +7,7 @@ what ends up on disk. For the rules a change must keep, see
 ## Crates and hosts
 
 ```text
-host ──► TemplarLib::call(method, params) ──► dispatch ──► handlers ──► templar-core ──► BDK 0.30 / LWK 0.20
+host ──► TemplarLib::call(method, params) ──► dispatch ──► handlers ──► templar-core ──► bdk_wallet 3 / LWK 0.20
                                               (templarlib)                                 Electrum, elementsd RPC,
                                                                                            USB devices, HTTP services
 ```
@@ -251,7 +251,8 @@ Everything lives under the data directory. Which directory:
 | `registry.enc` | The wallet registry sealed with the vault key: recovery phrases, descriptors, frozen coins, Liquid configs. | sealed |
 | `registry.json` (+ `.bak`, `.tmp`) | The plaintext registry of an install with no vault. Shredded when a vault is set up. A wallet with a recovery phrase cannot be created without a vault. | yes, on legacy installs |
 | `templar_wallet.json` | App config (`data_dir`, last wallet, Liquid network) when the data directory was given explicitly. | no |
-| `bdk_sw_<fingerprint>/`, `bdk_ms_<wallet id>/`, `bdk_hw_db/`, `bdk_watchonly_db/` | BDK sled databases (addresses, transactions, sync state). | no |
+| `bdk_sw_<fingerprint>.sqlite`, `bdk_ms_<wallet id>.sqlite`, `bdk_hw_<wallet id>.sqlite` (hardware, watch-only, air-gap), `bdk_policy_<…>.sqlite` (and their `bitcoin-regtest/` twins) | One SQLite wallet database per Bitcoin wallet and network (`bdk_wallet`: descriptors, revealed addresses, transactions, the chain it last synced). A `.sqlite.broken` beside one is a file that could not be read, set aside; the new one takes the old sled index when there is one, and the next sync fills it in. | no |
+| `bdk_sw_<fingerprint>/` and the other `bdk_*` directories | The sled databases of engines before 0.6. Never written; a new SQLite file takes the last shown receive and change index from them once, so no address is handed out twice. Removed with the wallet. | no |
 | LWK cache directories | `Wollet` persistence per network and descriptor; a cache, rebuilt when inconsistent. | no |
 | `peg_orders.json`, `swap_offers.json`, `atomic_swaps.json` | Peg orders (addresses, txids, a peg-in's claim script and derivation index, signed transactions kept until they are seen on chain), the wallet's own LiquiDEX offers, HTLC swap records. | no keys (swap keys and the maker's preimage are re-derived from the seed when needed) |
 | `payjoin/<wallet id>/<session id>.json` (testnet), `bitcoin-regtest/payjoin/…` (regtest) | One payjoin send session each (with `payjoin`): the public session object, the signed Original (the fallback), the fee terms, the crate's sender state (v1: the sender; v2: its event log, with the HPKE reply key that decrypts the receiver's answer), the previewed cancellation (unsigned, then signed once `payjoin_cancel` signed it) with the txids of every cancellation signed, and a revision number. Deleted with the wallet. | no wallet keys; the Original is a signed transaction |

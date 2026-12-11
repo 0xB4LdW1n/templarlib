@@ -721,7 +721,11 @@ other.
 
 Returns: `{btc: string, liquid: string}`, each `"ok"`, `"skipped"` (no
 side on that chain) or `"error: <reason>"`. Errors: only when the wallet
-cannot be opened. With a Liquid side it also reads the active order
+cannot be opened. The Bitcoin server is asked without holding the engine,
+so other calls go on meanwhile; if another wallet was opened (or this one
+reopened) in that time, both outcomes are `"error: the wallet changed
+while it was syncing; sync again"` and nothing is applied
+([Bitcoin sync and the lock](ARCHITECTURE.md#bitcoin-sync-and-the-lock)). With a Liquid side it also reads the active order
 book's asset registry ([Asset names](#asset-names)), best-effort and at
 most every 20 s: a book without one, or out of reach, changes nothing.
 
