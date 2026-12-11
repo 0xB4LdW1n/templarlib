@@ -5338,6 +5338,386 @@ fn live_testlab_wallet_created_before_joining_sees_its_regtest_funds() {
     panic!("the regtest funds never showed in this engine");
 }
 
+// ── Live: the Bitcoin wallet on a scratch Templar testlab ──────────
+
+/// The BTC balance of `id` after a Bitcoin sync that must succeed.
+fn lab_btc(env: &mut TestEnv, id: &str) -> i64 {
+    let s = env.ok("sync_wallet", json!({ "wallet_id": id }));
+    assert_eq!(s["btc"], json!("ok"), "sync: {s}");
+    btc_shown(env, id)
+}
+
+/// The BTC balance `get_wallet_summary` shows, without syncing.
+fn btc_shown(env: &mut TestEnv, id: &str) -> i64 {
+    let d = env.ok("get_wallet_summary", json!({ "wallet_id": id }));
+    d["assets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["asset_id"] == json!("BTC"))
+        .map(|a| a["amount"].as_i64().unwrap())
+        .unwrap_or(0)
+}
+
+/// Syncs until the BTC balance of `id` is `want` (the lab's Electrum
+/// indexes a block or a mempool change a few seconds after the fact).
+fn lab_wait_btc(env: &mut TestEnv, id: &str, what: &str, want: i64) {
+    let mut last = 0;
+    for _ in 0..60 {
+        last = lab_btc(env, id);
+        if last == want {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    panic!("{what}: BTC balance {last}, expected {want}");
+}
+
+/// `id`'s Bitcoin activity rows, after a sync.
+fn btc_rows(env: &mut TestEnv, id: &str) -> Vec<Value> {
+    lab_btc(env, id);
+    env.ok("list_activity", json!({ "wallet_id": id }))
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["chain"] != json!("liquid"))
+        .cloned()
+        .collect()
+}
+
+/// The fee of a confirmed Bitcoin row (`fee`: "N sats").
+fn row_fee(row: &Value) -> Option<i64> {
+    row["fee"].as_str()?.strip_suffix(" sats")?.parse().ok()
+}
+
+/// Syncs until every Bitcoin row of `id` is confirmed.
+fn lab_wait_confirmed(env: &mut TestEnv, id: &str, what: &str) -> Vec<Value> {
+    let mut rows = Vec::new();
+    for _ in 0..60 {
+        rows = btc_rows(env, id);
+        if rows.iter().all(|r| r["confirmations"].as_u64() > Some(0)) {
+            return rows;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    panic!("{what}: rows still unconfirmed: {rows:?}");
+}
+
+fn lab_btc_address(env: &mut TestEnv, id: &str) -> String {
+    env.ok(
+        "generate_receive_address",
+        json!({ "wallet_id": id, "asset": "BTC" }),
+    )["address"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// Signs `psbt` with `signer`'s keys and broadcasts it from `sender`.
+fn lab_sign_and_broadcast(
+    signer: (&mut TestEnv, &str),
+    sender: Option<(&mut TestEnv, &str)>,
+    psbt: &str,
+) -> String {
+    let (env, id) = signer;
+    let signed = env.ok("sign_psbt", json!({ "wallet_id": id, "psbt_base64": psbt }));
+    let signed = signed.as_str().unwrap();
+    let (env, id) = sender.unwrap_or((env, id));
+    env.ok(
+        "broadcast_signed_psbt",
+        json!({ "wallet_id": id, "psbt_base64": signed }),
+    )
+    .as_str()
+    .unwrap()
+    .to_string()
+}
+
+/// The Bitcoin wallet end to end on `bdk_wallet` against a scratch lab's
+/// regtest and Electrum: a payment seen by the payee before and after its
+/// block; a replacement (RBF), a child (CPFP) and a cancel, each seen the
+/// same way by both sides (the payee drops a payment cancelled by a
+/// transaction it never sees); a consolidation; a watch-only copy that
+/// shows the same balance and spends through an air-gap signature; a 2-of-2
+/// multisig held by two engines, one starting the spend and the other
+/// co-signing; the payer's balance equal to what it was given, less what
+/// it paid and the fees its activity reports; and that balance shown again,
+/// before any sync, by an engine reopened on the same data directory. See
+/// docs/guides/LIVE_TESTS.md.
+#[test]
+#[ignore = "needs a scratch Templar testlab (TEMPLAR_LIVE_TESTLAB_URL)"]
+fn live_testlab_bitcoin_send_bump_watch_only_and_multisig() {
+    let lab = std::env::var("TEMPLAR_LIVE_TESTLAB_URL")
+        .expect("TEMPLAR_LIVE_TESTLAB_URL is not set (docs/guides/LIVE_TESTS.md)");
+    let lab = lab.trim_end_matches('/').to_string();
+    let fund = |address: &str, btc: &str| {
+        let sent = lab_post(
+            &format!("{lab}/admin/api/send"),
+            json!({ "network": "bitcoin-regtest", "address": address, "amount": btc }),
+        );
+        eprintln!("[live] funded {btc} BTC: {}", sent["txid"]);
+    };
+    let mine = || live_mine(&lab, "bitcoin");
+    let LabWallet {
+        env: mut a,
+        id: a_id,
+    } = LabWallet::join(&lab, "Live BTC A");
+    let LabWallet {
+        env: mut b,
+        id: b_id,
+    } = LabWallet::join(&lab, "Live BTC B");
+    let a_id = a_id.as_str();
+    let b_id = b_id.as_str();
+
+    // A gets three coins.
+    for btc in ["0.002", "0.001", "0.0005"] {
+        let address = lab_btc_address(&mut a, a_id);
+        fund(&address, btc);
+    }
+    mine();
+    let given = 350_000;
+    lab_wait_btc(&mut a, a_id, "A's funding", given);
+
+    let mut to_b = 0;
+    let send = |a: &mut TestEnv, b: &mut TestEnv, amount: i64, rate: f64| -> String {
+        let address = lab_btc_address(b, b_id);
+        let txid = a.ok(
+            "send_transaction",
+            json!({
+                "wallet_id": a_id,
+                "asset_id": "BTC",
+                "outputs": [{ "address": address, "amount_sats": amount }],
+                "fee_rate": rate,
+            }),
+        );
+        txid.as_str().unwrap().to_string()
+    };
+    let bump = |a: &mut TestEnv, txid: &str, action: &str, method: &str, rate: f64| -> String {
+        let preview = a.ok(
+            "preview_fee_bump",
+            json!({
+                "wallet_id": a_id, "txid": txid, "action": action,
+                "method": method, "fee_rate": rate,
+            }),
+        );
+        let expected = if action == "cancel" { "cancel" } else { method };
+        assert_eq!(preview["method"], json!(expected), "{preview}");
+        let psbt = preview["psbt_base64"].as_str().unwrap();
+        lab_sign_and_broadcast((a, a_id), None, psbt)
+    };
+    let txids = |rows: &[Value]| -> Vec<String> {
+        rows.iter()
+            .map(|r| r["txid"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // A plain payment: B sees it unconfirmed, then confirmed.
+    let paid = send(&mut a, &mut b, 50_000, 2.0);
+    to_b += 50_000;
+    eprintln!("[live] payment {paid}");
+    lab_wait_btc(&mut b, b_id, "B sees the payment in the mempool", to_b);
+    mine();
+    lab_wait_confirmed(&mut b, b_id, "the payment's block");
+
+    // RBF: the replacement pays B the same, and neither side keeps the
+    // replaced transaction.
+    let slow = send(&mut a, &mut b, 20_000, 1.0);
+    to_b += 20_000;
+    lab_wait_btc(&mut b, b_id, "B sees the slow payment", to_b);
+    let fast = bump(&mut a, &slow, "speed_up", "rbf", 5.0);
+    eprintln!("[live] {slow} replaced by {fast}");
+    mine();
+    for (env, id, who) in [(&mut a, a_id, "A"), (&mut b, b_id, "B")] {
+        let rows = lab_wait_confirmed(env, id, "the replacement's block");
+        assert!(txids(&rows).contains(&fast), "{who}: {rows:?}");
+        assert!(!txids(&rows).contains(&slow), "{who}: {rows:?}");
+    }
+    lab_wait_btc(&mut b, b_id, "B after the replacement", to_b);
+
+    // CPFP: a child of A's change; both confirm together.
+    let parent = send(&mut a, &mut b, 10_000, 1.0);
+    to_b += 10_000;
+    let child = bump(&mut a, &parent, "speed_up", "cpfp", 10.0);
+    eprintln!("[live] {parent} sped up by its child {child}");
+    mine();
+    let rows = lab_wait_confirmed(&mut a, a_id, "the parent and child's block");
+    assert!(txids(&rows).contains(&parent) && txids(&rows).contains(&child));
+    lab_wait_btc(&mut b, b_id, "B after the CPFP", to_b);
+
+    // Cancel: B saw the payment in the mempool, the void pays only A, and
+    // B drops the payment once the void is mined.
+    let cancelled = send(&mut a, &mut b, 15_000, 1.0);
+    lab_wait_btc(&mut b, b_id, "B sees the payment to cancel", to_b + 15_000);
+    let void = bump(&mut a, &cancelled, "cancel", "auto", 5.0);
+    eprintln!("[live] {cancelled} cancelled by {void}");
+    mine();
+    lab_wait_btc(&mut b, b_id, "B drops the cancelled payment", to_b);
+    let rows = lab_wait_confirmed(&mut a, a_id, "the void's block");
+    assert!(txids(&rows).contains(&void) && !txids(&rows).contains(&cancelled));
+
+    // Consolidation of every coin A holds.
+    let coins: Vec<String> = a
+        .ok(
+            "list_utxos",
+            json!({ "wallet_id": a_id, "chain": "bitcoin" }),
+        )
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["outpoint"].as_str().unwrap().to_string())
+        .collect();
+    assert!(coins.len() >= 2, "{coins:?}");
+    let merged = a.ok(
+        "consolidate_utxos",
+        json!({ "wallet_id": a_id, "outpoints": coins, "chain": "BTC", "fee_rate": 1.0 }),
+    );
+    eprintln!("[live] consolidated {} coins: {merged}", coins.len());
+    mine();
+    lab_wait_confirmed(&mut a, a_id, "the consolidation's block");
+    let left = a.ok(
+        "list_utxos",
+        json!({ "wallet_id": a_id, "chain": "bitcoin" }),
+    );
+    assert_eq!(left.as_array().unwrap().len(), 1, "{left}");
+
+    // A watch-only copy of A: the same balance; it builds a payment, A
+    // signs it as an air-gap signer would, the copy broadcasts.
+    let info = a.ok("get_wallet_info", json!({ "wallet_id": a_id }));
+    let mut w = TestEnv::new();
+    w.ok("set_test_server", json!({ "url": lab }));
+    let w_id = w.ok(
+        "create_watch_only_wallet",
+        json!({
+            "name": "Live BTC A, watched",
+            "recv_desc": info["receive_descriptor"],
+            "change_desc": info["change_descriptor"],
+            "airgap": true,
+        }),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let a_now = lab_btc(&mut a, a_id);
+    lab_wait_btc(&mut w, &w_id, "the watch-only copy", a_now);
+    let b_address = lab_btc_address(&mut b, b_id);
+    let unsigned = w.ok(
+        "build_unsigned_psbt",
+        json!({
+            "wallet_id": w_id,
+            "outputs": [{ "address": b_address, "amount_sats": 5_000 }],
+            "fee_rate": 2.0,
+        }),
+    );
+    let airgap = lab_sign_and_broadcast(
+        (&mut a, a_id),
+        Some((&mut w, &w_id)),
+        unsigned.as_str().unwrap(),
+    );
+    to_b += 5_000;
+    eprintln!("[live] air-gap payment {airgap}");
+    mine();
+    lab_wait_btc(&mut b, b_id, "B after the air-gap payment", to_b);
+    lab_wait_confirmed(&mut a, a_id, "the air-gap payment's block");
+    let a_now = lab_btc(&mut a, a_id);
+    lab_wait_btc(&mut w, &w_id, "the watch-only copy after it spent", a_now);
+
+    // A pays out exactly what B got, plus the fees its rows report (a
+    // confirmed row gives its fee as `fee`, "N sats"; `fee_sats` is for
+    // the fee-bump view of an unconfirmed one).
+    let fees: i64 = btc_rows(&mut a, a_id)
+        .iter()
+        .filter(|r| r["direction"] != json!("incoming"))
+        .map(|r| row_fee(r).unwrap_or_else(|| panic!("A knows the fee it paid: {r}")))
+        .sum();
+    eprintln!("[live] A: given {given}, paid {to_b}, fees {fees}, holds {a_now}");
+    assert_eq!(a_now, given - to_b - fees);
+    lab_wait_btc(&mut b, b_id, "B in the end", to_b);
+
+    // A 2-of-2 of A's and B's keys, one copy in each engine.
+    let mnemonic = |env: &mut TestEnv, id: &str| -> String {
+        let words = env.ok("get_mnemonic", json!({ "wallet_id": id }));
+        let words: Vec<&str> = words
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w.as_str().unwrap())
+            .collect();
+        words.join(" ")
+    };
+    let xa = a.ok("get_cosigner_xpub", json!({ "wallet_id": a_id }));
+    let xb = b.ok("get_cosigner_xpub", json!({ "wallet_id": b_id }));
+    let shared = |env: &mut TestEnv, local: String| -> String {
+        env.ok(
+            "create_multisig_wallet",
+            json!({
+                "name": "Live 2-of-2",
+                "required_sigs": 2,
+                "total_signers": 2,
+                "cosigner_xpubs": [xa, xb],
+                "local_mnemonics": [local],
+            }),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let a_words = mnemonic(&mut a, a_id);
+    let b_words = mnemonic(&mut b, b_id);
+    let ms_a = shared(&mut a, a_words);
+    let ms_b = shared(&mut b, b_words);
+    let ms_address = lab_btc_address(&mut a, &ms_a);
+    assert_eq!(ms_address, lab_btc_address(&mut b, &ms_b));
+    fund(&ms_address, "0.001");
+    mine();
+    lab_wait_btc(&mut a, &ms_a, "A's copy of the 2-of-2", 100_000);
+    lab_wait_btc(&mut b, &ms_b, "B's copy of the 2-of-2", 100_000);
+    let b_address = lab_btc_address(&mut b, b_id);
+    let partial = a.ok(
+        "send_transaction",
+        json!({
+            "wallet_id": ms_a,
+            "asset_id": "BTC",
+            "outputs": [{ "address": b_address, "amount_sats": 30_000 }],
+            "fee_rate": 2.0,
+        }),
+    );
+    assert_eq!(partial["sigs_have"], json!(1), "{partial}");
+    assert_eq!(partial["sigs_needed"], json!(2), "{partial}");
+    let spent = lab_sign_and_broadcast(
+        (&mut b, &ms_b),
+        Some((&mut a, &ms_a)),
+        partial["partial_psbt"].as_str().unwrap(),
+    );
+    eprintln!("[live] 2-of-2 spend {spent}");
+    mine();
+    to_b += 30_000;
+    lab_wait_btc(&mut b, b_id, "B paid by the 2-of-2", to_b);
+    let rows = lab_wait_confirmed(&mut a, &ms_a, "the 2-of-2 spend's block");
+    let fee = rows
+        .iter()
+        .find(|r| r["txid"] == json!(spent))
+        .and_then(row_fee)
+        .unwrap();
+    lab_wait_btc(&mut a, &ms_a, "A's copy after the spend", 70_000 - fee);
+    lab_wait_btc(&mut b, &ms_b, "B's copy after the spend", 70_000 - fee);
+
+    // The wallet database keeps it all: reopened as a host restarts it
+    // (the saved lab profile with it), A shows its balance before it syncs.
+    a.keep = true;
+    let dir = a.dir.clone();
+    drop(a);
+    let mut a = TestEnv {
+        state: AppState::with_data_dir(dir.clone()),
+        dir,
+        keep: false,
+    };
+    a.ok(
+        "unlock_vault",
+        json!({ "passphrase": TEST_VAULT_PASSPHRASE }),
+    );
+    assert_eq!(btc_shown(&mut a, a_id), a_now);
+    lab_wait_btc(&mut a, a_id, "A reopened, after a sync", a_now);
+}
+
 // ── Live: the native peg on a Templar testlab ──────────────────────
 
 impl LabWallet {

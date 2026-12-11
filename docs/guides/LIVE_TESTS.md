@@ -1,10 +1,10 @@
 # Running the ignored tests
 
-`cargo test --workspace` is offline and is the gate. Eighteen tests are
+`cargo test --workspace` is offline and is the gate. Some tests are
 `#[ignore]`d because they need something the gate does not have: a local
 Elements regtest node, a running Templar testlab, a payjoin directory, a
 running Templar Protocol site, a public Electrum server, a public faucet,
-or time. This guide says what each one needs and how to run it.
+time, or a data directory made by another engine version. This guide says what each one needs and how to run it.
 
 List them:
 
@@ -148,6 +148,22 @@ issuance then reports `book_registered: false`, `book_error: "this order
 book has no asset registry"`, as on 2026-11-17 against the owner's lab);
 with the registry, `issue_asset` announces the token and other wallets
 name it (`live_testlab_registered_token_is_named_for_another_wallet`).
+
+## The Bitcoin wallet against a scratch testlab
+
+| Test | Crate | What it proves |
+|---|---|---|
+| `live_testlab_bitcoin_send_bump_watch_only_and_multisig` | templarlib | the Bitcoin wallet (`bdk_wallet`, the lab's Electrum) end to end: A gets three coins through the admin API; a payment to B that B sees in the mempool, then confirmed; a replacement (`preview_fee_bump` `rbf`, `sign_psbt`, `broadcast_signed_psbt`) after which neither wallet lists the replaced transaction; a child (`cpfp`) confirmed with its parent; a cancel of a payment B had seen in the mempool, which B drops once the void (paying only A) is mined; `consolidate_utxos` of every coin, leaving one; a watch-only copy of A (`create_watch_only_wallet`, `airgap`) showing A's balance, building a payment that A signs and the copy broadcasts; A's balance equal to what it got, less what B got and the `fee_sats` of its rows; a 2-of-2 of A's and B's keys in two engines, A's `send_transaction` answering a partial PSBT that B co-signs and A broadcasts, both copies then showing the same balance; and A's engine reopened on its data directory showing its balance before any sync |
+
+It needs a **scratch** lab (it funds and mines through the admin API),
+and no default URL is assumed:
+
+```bash
+TEMPLAR_LIVE_TESTLAB_URL=http://127.0.0.1:<scratch lab port> \
+cargo test -p templarlib live_testlab_bitcoin -- --ignored --nocapture
+```
+
+It moves 0.0045 BTC in and prints every txid.
 
 ## Payjoin against a scratch testlab and two payjoin-mailrooms
 
@@ -396,4 +412,6 @@ test wallet's; never use a phrase that holds anything.
 |---|---|---|---|
 | `debug_watch_only_scan` | templar-core | Bitcoin testnet Electrum (`TEMPLAR_ELECTRUM_URL` or the first default server) | `cargo test -p templar-core debug_watch_only_scan -- --ignored --nocapture`: prints each UTXO's keychain and index for a fixed testnet xpub; a debugging probe, it asserts nothing about your setup |
 | `print_escrow_fixture` | templar-core | nothing | `cargo test -p templar-core print_escrow_fixture -- --ignored --nocapture`: prints the escrow PSET fixture the contract tests pin; regenerate it only when the escrow shape changes on purpose |
+| `make_reference_data_dir` | templarlib | `TEMPLAR_REF_DATADIR` | run with an older engine: writes there a data directory with one software, one watch-only and one multisig wallet, receive addresses shown and never paid, and `reference.json` naming them (test keys only) |
+| `check_reference_data_dir` | templarlib | `TEMPLAR_REF_DATADIR` | run with this engine on a **copy** of such a directory (it is migrated in place): no wallet hands out again an address it already showed. `tests/fixtures/datadir-0.5.0` is one made by engine 0.5.0, checked offline by the gate |
 | `measure_current_kdf_cost` | templar-core | time | `cargo test -p templar-core measure_current_kdf_cost -- --ignored --nocapture`: prints what one Argon2id derivation with the production parameters costs on this machine (dev builds compile Argon2 optimised, so no `--release` is needed) |
