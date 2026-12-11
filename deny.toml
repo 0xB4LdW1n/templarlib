@@ -24,6 +24,7 @@ ignore = [
     { id = "RUSTSEC-2026-0382", reason = "rustls-webpki 0.101 via bdk 0.30 -> electrum-client 0.18; no fix on that line" },
     { id = "RUSTSEC-2026-0381", reason = "webpki-roots 0.22 via bdk 0.30 -> electrum-client 0.18; fixed only in 1.x" },
     { id = "RUSTSEC-2021-0127", reason = "serde_cbor is unmaintained; used only for Jade's CBOR dialect behind the `hardware` feature" },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1 via lwk_wollet 0.20 -> age; the affected AVX-512 (IFMA) backend builds only on nightly (cfg nightly + simd backend), releases use stable; fixed only in 5.1, goes with an LWK upgrade" },
 ]
 
 [licenses]
