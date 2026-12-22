@@ -851,6 +851,9 @@ fn announce_to_book(
     txid: &str,
     vin: u32,
 ) -> (bool, Option<String>) {
+    if !state.book_enabled {
+        return (false, None);
+    }
     use templar_core::liquid::book_assets::{register_asset, BookAssetsError};
     let Some(contract) = contract else {
         return (

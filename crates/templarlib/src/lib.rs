@@ -4,6 +4,10 @@
 //! stateful application workflows shared by Flutter, terminal clients, and
 //! future enterprise integrations.
 
+#[cfg(feature = "block-filters")]
+pub use templar_core::bitcoin::filters;
+pub use templar_core::route::{clear_tor, install_tor, tor_enabled};
+
 mod dispatch;
 mod handlers;
 mod state;
@@ -183,6 +187,30 @@ impl TemplarLib {
         Self {
             state: Mutex::new(AppState::with_data_dir(data_dir.into())),
         }
+    }
+
+    /// Host preferences are validated again here before opening any wallet.
+    /// Existing chain handles retain their server, so invalidate them on change.
+    pub fn configure_nodes(&self, params: &Value) -> Result<(), String> {
+        let field = |key: &str| {
+            params
+                .get(key)
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("Missing {key} endpoint"))
+        };
+        let nodes = templar_core::endpoints::DeveloperNodes::parse(
+            field("bitcoin")?,
+            field("liquid")?,
+            field("orderbook")?,
+        )?;
+        let mut state = self.state.lock().map_err(|_| "Engine unavailable")?;
+        state.book_enabled = params.get("developer").and_then(Value::as_str) == Some("true");
+        if state.nodes != nodes {
+            state.close_active_wallet();
+            state.nodes = nodes;
+            handlers::asset_names::reload(&mut state);
+        }
+        Ok(())
     }
 
     /// Execute one application method and return the stable JSON envelope.

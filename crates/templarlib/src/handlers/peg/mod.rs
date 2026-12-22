@@ -440,11 +440,11 @@ pub fn claim(
 // ── Funding refusals ─────────────────────────────────────────────────────────
 
 /// The names of the active chains, as a refusal says them: `Bitcoin
-/// regtest` / `Bitcoin testnet`, `Liquid regtest` / `Liquid testnet`.
+/// regtest` / `Bitcoin testnet4`, `Liquid regtest` / `Liquid testnet`.
 pub(super) fn chain_names(state: &AppState) -> (String, String) {
     let bitcoin = match state.bitcoin_backend().network {
         bdk_wallet::bitcoin::Network::Regtest => "Bitcoin regtest",
-        _ => "Bitcoin testnet",
+        _ => "Bitcoin testnet4",
     };
     let liquid = if state.liquid_network.is_regtest() {
         "Liquid regtest"
@@ -564,7 +564,9 @@ fn refresh(state: &mut AppState, order: &mut StoredOrder, payouts_taken: &[Strin
     let before = order.clone();
     if order.native.is_some() {
         native::refresh(state, order, payouts_taken);
-    } else if order.sideswap.is_some() {
+    } else if order.sideswap.is_some()
+        && matches!(state.endpoints().peg_provider(&state.liquid_network), Ok(p) if matches!(p.value, PegProvider::SideSwap { .. }))
+    {
         sideswap::refresh(state, order, payouts_taken);
     }
     *order != before

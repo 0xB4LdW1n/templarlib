@@ -23,7 +23,7 @@ use crate::bitcoin::wallet::{electrum_env_override, BitcoinBackend};
 use crate::error::{PegError, TemplarError};
 use crate::liquid::chain::LiquidBackend;
 use crate::liquid::network::{env_non_empty, LiquidNetwork, ENV_REGTEST_POLICY_ASSET};
-use crate::sideswap::{DEFAULT_TESTNET_URL as DEFAULT_SIDESWAP_TESTNET_URL, ENV_SIDESWAP_URL};
+
 use crate::test_server::TestServerProfile;
 
 /// Origin of the local order book (`templar-orderbook` on its default port).
@@ -102,17 +102,70 @@ impl<T> Resolved<T> {
     }
 }
 
+/// Optional overrides for the public test networks. Never replace a
+/// regtest chain or an environment-pinned endpoint with a testnet node.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeveloperNodes {
+    bitcoin: Option<String>,
+    liquid: Option<String>,
+    book: Option<String>,
+}
+impl DeveloperNodes {
+    pub fn parse(btc: &str, liquid: &str, book: &str) -> Result<Self, String> {
+        let node = |raw: &str| -> Result<Option<String>, String> {
+            if raw.is_empty() {
+                return Ok(None);
+            }
+            let (host, tls) = crate::test_server::split_electrum_url(raw)?;
+            if !tls || host.matches(':').count() != 1 || host.contains('_') {
+                return Err("Use ssl://hostname:port".into());
+            }
+            Ok(Some(host))
+        };
+        let book = if book.is_empty() {
+            None
+        } else {
+            let url = crate::test_server::normalize_base_url(book).map_err(|e| e.to_string())?;
+            if !url.starts_with("https://")
+                && !matches!(
+                    reqwest::Url::parse(&url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_owned))
+                        .as_deref(),
+                    Some("localhost" | "127.0.0.1" | "[::1]")
+                )
+            {
+                return Err("Use HTTPS for remote order books".into());
+            }
+            Some(url)
+        };
+        Ok(Self {
+            bitcoin: node(btc)?.map(|s| format!("ssl://{s}")),
+            liquid: node(liquid)?,
+            book,
+        })
+    }
+}
+
 /// The resolver: the environment, plus the stored test-server profile when
 /// there is one.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Endpoints<'a> {
     profile: Option<&'a TestServerProfile>,
+    nodes: Option<&'a DeveloperNodes>,
 }
 
 impl<'a> Endpoints<'a> {
     /// The resolver over `profile` (none = environment and defaults only).
     pub fn new(profile: Option<&'a TestServerProfile>) -> Self {
-        Self { profile }
+        Self {
+            profile,
+            nodes: None,
+        }
+    }
+    pub fn with_nodes(mut self, nodes: &'a DeveloperNodes) -> Self {
+        self.nodes = Some(nodes);
+        self
     }
 
     /// The test-server profile in use, if any.
@@ -123,6 +176,9 @@ impl<'a> Endpoints<'a> {
     /// Origin of the order book (no environment variable names it; the
     /// per-route variables below override single routes).
     pub fn orderbook_url(&self) -> Resolved<String> {
+        if let Some(book) = self.nodes.and_then(|n| n.book.as_ref()) {
+            return Resolved::new(book.clone(), Source::Setting);
+        }
         match self.profile {
             Some(p) => Resolved::new(p.orderbook_url.clone(), Source::Profile),
             None => Resolved::new(LOCAL_ORDERBOOK_URL.to_string(), Source::Default),
@@ -226,13 +282,26 @@ impl<'a> Endpoints<'a> {
         network: &LiquidNetwork,
     ) -> Result<Resolved<LiquidBackend>, TemplarError> {
         let regtest = self.profile.map(|p| &p.regtest);
-        LiquidBackend::resolve(network, regtest).map(|(b, s)| Resolved::new(b, s))
+        let (backend, source) = LiquidBackend::resolve(network, regtest)?;
+        if !network.is_regtest() && source == Source::Default {
+            if let Some(url) = self.nodes.and_then(|n| n.liquid.as_ref()) {
+                return Ok(Resolved::new(
+                    LiquidBackend::Electrum {
+                        url: url.clone(),
+                        tls: true,
+                        validate_domain: true,
+                    },
+                    Source::Setting,
+                ));
+            }
+        }
+        Ok(Resolved::new(backend, source))
     }
 
     /// The Bitcoin side that goes with the Liquid network `liquid`: Bitcoin
     /// regtest through the lab's Electrum when `liquid` is regtest and the
-    /// test server's `bitcoin_network` is `regtest`; Bitcoin testnet
-    /// otherwise, exactly as before. `TEMPLAR_ELECTRUM_URL` overrides the
+    /// test server's `bitcoin_network` is `regtest`; Bitcoin Testnet4
+    /// otherwise. `TEMPLAR_ELECTRUM_URL` overrides the
     /// Electrum server of whichever network that is.
     pub fn bitcoin_backend(&self, liquid: &LiquidNetwork) -> Resolved<BitcoinBackend> {
         let env = electrum_env_override();
@@ -246,7 +315,15 @@ impl<'a> Endpoints<'a> {
                 Source::Profile,
             ),
             (None, Some(_)) => Resolved::new(BitcoinBackend::testnet_default(), Source::Env),
-            (None, None) => Resolved::new(BitcoinBackend::testnet_default(), Source::Default),
+            (None, None) => {
+                let mut backend = BitcoinBackend::testnet_default();
+                if let Some(url) = self.nodes.and_then(|n| n.bitcoin.as_ref()) {
+                    backend.electrum_url = url.clone();
+                    backend.electrum_fallbacks.clear();
+                    return Resolved::new(backend, Source::Setting);
+                }
+                Resolved::new(backend, Source::Default)
+            }
         }
     }
 }
@@ -374,12 +451,8 @@ impl Endpoints<'_> {
     ///   names `"native"` with all three terms and the regtest in use is the
     ///   lab's own (an environment policy asset that points elsewhere is
     ///   not);
-    /// - on Liquid testnet: SideSwap's custodial swap service when the
-    ///   joined test server's config names `"sideswap"` for testnet (the
-    ///   profile only switches it on: the endpoint is
-    ///   `TEMPLAR_SIDESWAP_URL`, else SideSwap's testnet default); none
-    ///   otherwise — testnet has no parent chain, so an
-    ///   Elements peg cannot exist there.
+    /// - on Liquid testnet: no native peg. A SideSwap profile does not
+    ///   establish which Bitcoin testnet the service uses.
     pub fn peg_provider(
         &self,
         liquid: &LiquidNetwork,
@@ -392,23 +465,15 @@ impl Endpoints<'_> {
                 .and_then(|t| t.peg.as_ref())
                 .map(|peg| peg.provider.as_str());
             return match named {
-                Some("sideswap") => {
-                    let (url, source) = match env_non_empty(ENV_SIDESWAP_URL) {
-                        Some(url) => (url, Source::Env),
-                        None => (DEFAULT_SIDESWAP_TESTNET_URL.to_string(), Source::Profile),
-                    };
-                    crate::sideswap::check_url(&url)?;
-                    Ok(Resolved::new(PegProvider::SideSwap { url }, source))
-                }
+                Some("sideswap") => Err(unavailable(
+                    "SideSwap has no verified Bitcoin Testnet4 peg. Testnet3 and Testnet4 share address formats.".into(),
+                )),
                 Some(other) => Err(unavailable(format!(
                     "the test server names peg provider {other:?} for Liquid testnet, which \
                      this wallet does not support."
                 ))),
                 None => Err(unavailable(
-                    "Liquid testnet has no parent chain, so it has no native peg-in / peg-out \
-                     (a test server whose config names SideSwap for testnet enables its swap \
-                     service)."
-                        .into(),
+                    "Liquid testnet has no parent chain or native peg.".into(),
                 )),
             };
         }
@@ -551,13 +616,16 @@ mod tests {
         );
         // A plain regtest without a lab: Bitcoin stays testnet, as before.
         let r = Endpoints::default().bitcoin_backend(&LiquidNetwork::regtest_default());
-        assert_eq!(r.value.network, Network::Testnet);
+        assert_eq!(r.value.network, Network::Testnet4);
     }
 
     #[test]
     fn regtest_data_lives_apart_from_testnet_data() {
         let dir = std::path::Path::new("/data");
-        assert_eq!(BitcoinBackend::testnet_default().data_root(dir), dir);
+        assert_eq!(
+            BitcoinBackend::testnet_default().data_root(dir),
+            dir.join("bitcoin-testnet4")
+        );
         assert_eq!(
             BitcoinBackend::regtest("tcp://h:1").data_root(dir),
             dir.join("bitcoin-regtest")
@@ -589,19 +657,12 @@ mod tests {
         assert_eq!(t.instance_id, p.regtest.instance_id);
 
         let why = |e: &Endpoints<'_>, n: &LiquidNetwork| e.peg_provider(n).unwrap_err().to_string();
-        // Testnet: no parent chain. Without a lab, nothing; a lab naming
-        // SideSwap for testnet switches its service on (never a native peg).
         let err = why(&Endpoints::default(), &LiquidNetwork::testnet());
         assert!(err.starts_with("PEG_UNAVAILABLE: Liquid testnet"), "{err}");
-        let s = Endpoints::new(Some(&p))
-            .peg_provider(&LiquidNetwork::testnet())
-            .unwrap();
-        assert_eq!(s.value.name(), "sideswap");
-        assert_eq!(
-            s.value,
-            PegProvider::SideSwap {
-                url: DEFAULT_SIDESWAP_TESTNET_URL.into()
-            }
+        let err = why(&Endpoints::new(Some(&p)), &LiquidNetwork::testnet());
+        assert!(
+            err.starts_with("PEG_UNAVAILABLE: SideSwap") && err.contains("Testnet4"),
+            "{err}"
         );
         let mut q = p.clone();
         q.testnet = None;

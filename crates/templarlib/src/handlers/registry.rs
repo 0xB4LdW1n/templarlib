@@ -778,6 +778,11 @@ pub fn delete_wallet(state: &mut AppState, wallet_id: &str) -> Result<(), String
     state.registry.wallets.retain(|w| w.id != wallet_id);
     state.save_registry()?;
 
+    // Keep all pre-Testnet4 databases and signed Payjoin sessions in the
+    // old root intact. Only regtest can have a legacy sled directory.
+    let regtest = templar_core::BitcoinBackend::regtest("").data_root(&state.data_dir);
+    let testnet4 = templar_core::BitcoinBackend::testnet_default().data_root(&state.data_dir);
+    let roots = [&testnet4, &regtest];
     // Best-effort cleanup after the registry write succeeded: the entry is
     // gone either way, and a leftover database holds no key.
     if removed.is_some()
@@ -787,10 +792,7 @@ pub fn delete_wallet(state: &mut AppState, wallet_id: &str) -> Result<(), String
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
         // Its payjoin sessions, on either Bitcoin network.
-        for root in [
-            state.data_dir.clone(),
-            templar_core::BitcoinBackend::regtest("").data_root(&state.data_dir),
-        ] {
+        for root in roots {
             let path = root.join(crate::handlers::PAYJOIN_DIR).join(wallet_id);
             match std::fs::remove_dir_all(&path) {
                 Ok(()) => eprintln!("[delete_wallet] removed {}", path.display()),
@@ -800,12 +802,12 @@ pub fn delete_wallet(state: &mut AppState, wallet_id: &str) -> Result<(), String
         }
     }
     if let Some(entry) = removed {
-        if let Some(names) = bdk_db_names(&state.data_dir, &entry) {
+        if let Some(names) = bdk_db_names(&regtest, &entry) {
             let others: Vec<BdkDbNames> = state
                 .registry
                 .wallets
                 .iter()
-                .filter_map(|w| bdk_db_names(&state.data_dir, w))
+                .filter_map(|w| bdk_db_names(&regtest, w))
                 .collect();
             // Another registered wallet may resolve to the same name (two
             // entries of one recovery phrase; a multisig from before
@@ -824,16 +826,13 @@ pub fn delete_wallet(state: &mut AppState, wallet_id: &str) -> Result<(), String
             }
             // The testnet database and its Bitcoin regtest twin
             // (`BitcoinBackend::data_root`).
-            for root in [
-                state.data_dir.clone(),
-                templar_core::BitcoinBackend::regtest("").data_root(&state.data_dir),
-            ] {
+            for root in roots {
                 if !store_shared {
                     for path in WalletManager::store_files(&root.join(&names.store)) {
                         remove_quietly(&path, std::fs::remove_file(&path));
                     }
                 }
-                if !sled_shared {
+                if root == &regtest && !sled_shared {
                     let path = root.join(&names.sled);
                     remove_quietly(&path, std::fs::remove_dir_all(&path));
                 }

@@ -7,11 +7,15 @@ publish = false
 edition = "2021"
 
 [dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "sync", "io-util", "macros"], optional = true }
+bdk_kyoto = { version = "0.19", optional = true }
 # The Bitcoin wallet: descriptors, coin selection, signing, the chain state
 # of each wallet in its own SQLite file (`rusqlite`, SQLite built in), and
 # BIP 39 keys (`all-keys`). Hardware signing goes through `bitcoin::device`
 # and `hardware.rs`, not BDK's signers.
-bdk_wallet   = { version = "3.2", features = ["all-keys", "rusqlite"] }
+bdk_wallet   = { version = "3.2", features = ["all-keys"] }
+# Prepare once per batch. No persistent statement cache or WASM backend.
+rusqlite = { version = "0.42", default-features = false, features = ["bundled", "fallible_uint"] }
 # Bitcoin sync and broadcast over the Electrum client below (same version,
 # same rustls/ring TLS stack as Liquid).
 bdk_electrum = { version = "0.24", default-features = false, features = ["use-rustls-ring"] }
@@ -97,6 +101,9 @@ payjoin = { version = "1.3.0", default-features = false, features = ["v1", "v2"]
 tempfile = "3"
 
 [features]
+# Only the standalone network experiment consumes these sync hooks.
+experimental-transports = []
+block-filters = ["dep:tokio", "dep:bdk_kyoto"]
 default = ["hardware", "protocol", "payjoin"]
 # The wallet side of Templar Protocol (docs/CONNECTOR.md): the escrow account
 # key and the proof-of-key check PSET, in `liquid::protocol`. Pure Rust, no

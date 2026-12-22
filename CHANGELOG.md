@@ -7,6 +7,19 @@ with 0, any release may change the method contract.
 
 ## [Unreleased]
 
+### Fixed
+
+- Opening a software wallet without saved Liquid settings no longer logs
+  its confidential descriptor or SLIP77 master blinding key.
+
+### Changed
+
+- Bitcoin now uses Testnet4. Root-level Testnet3 files remain untouched.
+  Settle open swaps and Payjoin sessions before switching. The SideSwap
+  peg and v1 BTC–Liquid actions are disabled on Testnet4.
+- The SQLite adapter preserves BDK's schema and uses rusqlite 0.42.
+  The experimental Tor and filter clients are outside the app workspace.
+
 ## [0.6.0] — 2026-12-11
 
 ### Changed

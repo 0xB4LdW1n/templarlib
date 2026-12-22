@@ -241,6 +241,9 @@ fn native_for(
 /// status probe the UI polls go through it, so "what the status says" and
 /// "what actually runs" can never drift apart.
 pub fn resolve_hwi_bin() -> Option<PathBuf> {
+    if crate::route::tor_enabled() {
+        return None;
+    }
     if let Some(env) = hwi_env() {
         if env.bin.exists() {
             return Some(env.bin);

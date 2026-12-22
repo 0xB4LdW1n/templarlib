@@ -200,7 +200,7 @@ frees for this reason.
 
 ## 8. Networks and environment
 
-The engine runs on Bitcoin testnet and Liquid testnet, or a local Liquid
+The engine runs on Bitcoin Testnet4 and Liquid testnet, or a local Liquid
 regtest; mainnet is refused. Choose the Liquid network with
 `set_liquid_network` (persisted in the data directory's config when you use
 `with_data_dir`). Environment variables override the servers (Electrum,

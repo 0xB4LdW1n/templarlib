@@ -56,11 +56,11 @@ Joining a Templar test server (`set_test_server`) puts the engine on the
 lab's Liquid regtest beside its Bitcoin regtest; `set_liquid_network
 testnet` goes back to the public testnets. What changes with the network:
 
-| Method | Liquid testnet (Bitcoin testnet) | A lab's regtest (Bitcoin regtest) |
+| Method | Liquid testnet (Bitcoin Testnet4) | A lab's regtest (Bitcoin regtest) |
 |---|---|---|
 | `get_liquid_network`, `get_test_server` | testnet ids and public servers | the lab's policy asset, Electrum servers, order book; `active.protocol` and `faucet.available` |
-| `list_wallets`, `create_*`, `import_*`, `repair_multisig_wallet` | summaries say `network: "testnet"` | `"regtest"` |
-| `get_wallet_info` | `network: "Testnet"` | `"Regtest"` |
+| `list_wallets`, `create_*`, `import_*`, `repair_multisig_wallet` | summaries say `network: "testnet4"` | `"regtest"` |
+| `get_wallet_info` | `network: "Testnet4"` | `"Regtest"` |
 | `get_wallet_summary` | `liquid_network`/`bitcoin_network` testnet | regtest; the L-BTC row is the lab's policy asset |
 | `generate_receive_address`, `list_previous_addresses` | `tb1…` / `tlq1…` | `bcrt1…` / `el1…` |
 | `open_wallet`, `sync_wallet`, sends, PSBT/PSET, `list_*` reads | public Electrum servers | the lab's servers, Bitcoin data under `bitcoin-regtest/` |
@@ -70,8 +70,8 @@ testnet` goes back to the public testnets. What changes with the network:
 | `reregister_asset` | public registry and the book's registry | the book's registry only |
 | `list_markets`, `list_swaps`, `swap_*`, `list_my_offers` | the book with `network=liquid-testnet` | the lab's book with `network=liquid-regtest`; HTLC rows never takeable |
 | `swap_cancel` | testnet offers only | regtest offers only |
-| `peg_*` | SideSwap when the lab names it, else `PEG_UNAVAILABLE` | the lab's native Elements peg |
-| `atomic_swap_*` | available | list `[]`; the steps refuse (`… require Liquid testnet`) |
+| `peg_*` | `PEG_UNAVAILABLE` | the lab's native Elements peg |
+| `atomic_swap_*` | Testnet3 history only | list `[]`; the steps refuse (`… require Liquid testnet`) |
 | `protocol_check_pset`, `protocol_is_check_pset`, `inspect_pset` | testnet policy asset | the lab's policy asset |
 
 Never contacted on a lab's regtest: the public asset registry, SideSwap,
@@ -244,7 +244,7 @@ methods:
   {url, source}; `assets` is the book's public asset registry), liquid: {network, policy_asset, genesis_hash: string? (a
   custom regtest genesis), params_source, backend (`electrum` |
   `elements_rpc`), backend_description, backend_source}, bitcoin:
-  {network (`bitcoin-testnet` | `bitcoin-regtest`), electrum_url,
+  {network (`bitcoin-testnet4` | `bitcoin-regtest`), electrum_url,
   source}, protocol: {url, source}?}`: `protocol` is the joined lab's
   `protocol_url` (`source: "profile"`) while the active network is the
   lab's own regtest, null otherwise. Today the protocol runs on a test
@@ -745,7 +745,7 @@ book_source: string?}], recent_activity: [{txid, direction: "incoming" |
 "outgoing" | "self", chain: "bitcoin" | "liquid", amount, ticker,
 timestamp: int, confirmations: u32, note?, counterparty?, asset_id:
 string? (Liquid rows), metadata_source}], liquid_network, bitcoin_network
-("bitcoin-testnet" | "bitcoin-regtest")}`. Offline: an asset the wallet
+("bitcoin-testnet4" | "bitcoin-regtest")}`. Offline: an asset the wallet
 does not know is named from the cached registry ([Asset
 names](#asset-names)). Errors: the common ones.
 
@@ -2223,16 +2223,8 @@ Pegs go through the **provider** of the active network
   `pegout_max_sat`: the Elements peg between the lab's Bitcoin regtest and
   its Liquid regtest. Real coins, a real claim, a real federation payment.
   Needs a software wallet with Liquid (it signs with this app's keys).
-- **sideswap**, on Liquid testnet when the joined test server's config
-  names `"sideswap"` for testnet: SideSwap's service at
-  `wss://api-testnet.sideswap.io/json-rpc-ws` (`TEMPLAR_SIDESWAP_URL`
-  overrides it; `wss://` only, `ws://` on loopback). **Not a peg**: a
-  custodial swap by a third party (testnet has no parent chain), on
-  Bitcoin testnet3 — the chain the wallet's testnet Electrum serves.
-  SideSwap gives a deposit address per order and pays out by itself; there
-  is no `peg_claim`. Only the receive address, the direction and a fee
-  rate are sent to SideSwap. Hosts should label these orders as SideSwap
-  swaps.
+- **sideswap** is disabled on Bitcoin Testnet4 even if a lab profile
+  advertises it. A Testnet3 deposit address cannot identify its chain.
 - none elsewhere: Liquid testnet without such a test server, and a plain
   regtest without a test server, have no peg. `peg_quote`, `peg_start`,
   `peg_fund` and `peg_claim` then answer `PEG_UNAVAILABLE: <why>`.
@@ -2633,6 +2625,11 @@ Returns: `string`, the txid. Errors: `Unknown swap offer on <network>: …`
 broadcast errors.
 
 ## Bitcoin ↔ Liquid HTLC swaps
+
+**Legacy v1 contract.** On Testnet4, only `atomic_swap_list` returns
+records, each with `availability: "testnet3_read_only"` and no actions.
+No request reaches the coordinator. Settle open Testnet3 swaps with the
+previous version before switching. The descriptions below document v1.
 
 Testnet only, software wallets with both chains. The order book service
 (`active.orderbook.atomic_swaps`) coordinates the public state; keys and the maker's preimage are

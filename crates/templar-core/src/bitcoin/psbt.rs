@@ -170,7 +170,7 @@ pub fn inspect_psbt(
     psbt_base64: &str,
     wallet: Option<&WalletManager>,
 ) -> Result<PsbtInspectionResult, TemplarError> {
-    inspect_psbt_on(psbt_base64, wallet, Network::Testnet)
+    inspect_psbt_on(psbt_base64, wallet, Network::Testnet4)
 }
 
 /// [`inspect_psbt`], with outputs rendered on `network` when no wallet is
@@ -496,7 +496,7 @@ impl WalletManager {
 
                 // Convert to bitcoin::PublicKey (always compressed for segwit)
                 let btc_pk =
-                    PrivateKey::new(child_xprv.private_key, Network::Testnet).public_key(&secp);
+                    PrivateKey::new(child_xprv.private_key, Network::Testnet4).public_key(&secp);
 
                 let sig = secp.sign_ecdsa(&msg, &child_xprv.private_key);
                 psbt.inputs[idx].partial_sigs.insert(

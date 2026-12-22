@@ -162,14 +162,10 @@ pub fn open_wallet(state: &mut AppState, wallet_id: &str) -> Result<(), String> 
             mnemonic,
             liq_data_dir,
         ) {
-            Ok(mgr) => {
-                eprintln!(
-                    "[templarlib] Liquid auto-init OK on {liq_network}, descriptor={}",
-                    mgr.descriptor
-                );
-                state.liquid = Some(mgr);
-            }
-            Err(e) => eprintln!("[templarlib] Liquid auto-init ERROR: {}", e),
+            // The descriptor carries the SLIP77 master blinding key. Keep
+            // both the descriptor and parser diagnostics out of logs.
+            Ok(mgr) => state.liquid = Some(mgr),
+            Err(_) => eprintln!("[templarlib] Liquid auto-init failed on {liq_network}"),
         }
     } else {
         eprintln!(
@@ -296,7 +292,7 @@ fn finish_sync(
     let liquid = sync_liquid(state);
     // The active order book's asset names, best-effort: a book without a
     // registry, or out of reach, never fails the sync.
-    if state.liquid.is_some() {
+    if state.book_enabled && state.liquid.is_some() {
         asset_names::refresh(state);
     }
     state.last_sync_btc = Some(btc.clone());

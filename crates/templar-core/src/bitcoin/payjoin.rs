@@ -128,6 +128,7 @@ pub(crate) fn bounded(text: impl std::fmt::Display) -> String {
 pub(crate) fn payjoin_network(network: Network) -> Result<pjb::Network, String> {
     match network {
         Network::Testnet => Ok(pjb::Network::Testnet),
+        Network::Testnet4 => Ok(pjb::Network::Testnet4),
         Network::Regtest => Ok(pjb::Network::Regtest),
         Network::Signet => Ok(pjb::Network::Signet),
         _ => Err(tagged(

@@ -111,10 +111,10 @@ someone else. A new spend or sign path must do both.
 
 ## 6. Test networks only
 
-Bitcoin testnet; Liquid testnet or a local Liquid regtest. Mainnet is
+Bitcoin Testnet4; Liquid testnet or a local Liquid regtest. Mainnet is
 refused: keys on a mainnet coin type are refused at signing
 (`liquid/pset.rs`), LiquiDEX proposals on mainnet L-BTC are refused, BDK
-wallets are built for testnet (or Bitcoin regtest beside a Templar test
+wallets are built for Testnet4 (or Bitcoin regtest beside a Templar test
 server's Liquid regtest). Do not add a mainnet path, a mainnet
 default, or a setting that unlocks one.
 
@@ -123,18 +123,11 @@ default, or a setting that unlocks one.
   default). Add a server or backend there, not as another env lookup. A
   test-server profile is a trust boundary (`templar_core::test_server`):
   it is applied whole or not at all, and it never changes how Liquid
-  testnet is reached. Its testnet block can only switch the SideSwap peg
-  provider on; it names no server.
-
-- Peg methods need a provider for the active network
-  (`Endpoints::peg_provider`): the native Elements peg on a joined test
-  server's regtest, SideSwap on Liquid testnet when the profile names it,
-  none otherwise (`PEG_UNAVAILABLE`). Only `peg_fund` and `peg_claim` sign;
-  reading an order never does.
-- Liquid testnet only: Blockstream's public asset registry (never asked
-  on regtest), SideSwap, and the BTC ↔ Liquid HTLC swaps
-  (`cross_swaps::available_on`: elsewhere the list is `[]` and nothing is
-  contacted, the steps refuse). The order book and its asset registry
+  testnet is reached. Its testnet block cannot establish a Bitcoin chain.
+- Only a joined lab's native regtest peg is active. SideSwap is unavailable
+  on Testnet4. The v1 BTC ↔ Liquid coordinator has no Bitcoin network tag.
+  Legacy HTLC records are read-only and the wallet never submits them.
+- Liquid testnet only: Blockstream's public asset registry. The order book and its asset registry
   serve both networks, partitioned by `network`; a lab's faucet is asked
   only on that lab's own regtest (`Endpoints::faucet`).
 - Switching the Liquid network closes the open wallet. A wallet opened on

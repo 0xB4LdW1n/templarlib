@@ -38,8 +38,6 @@ use crate::liquid::network::LiquidNetwork;
 pub const SUPPORTED_CONFIG_VERSION: u32 = 1;
 /// Largest `/api/config` answer read. Version 1 is well under 2 KiB.
 pub const MAX_CONFIG_BYTES: u64 = 64 * 1024;
-/// TCP connect bound for the config fetch.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Whole-request bound for the config fetch: the engine mutex is held for
 /// the duration of the call, so a stalled server must not hold it longer.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -314,7 +312,7 @@ pub fn normalize_base_url(raw: &str) -> Result<String, TemplarError> {
 
 /// Splits `tcp://host:port` / `ssl://host:port` into `host:port` and the
 /// TLS flag.
-fn split_electrum_url(raw: &str) -> Result<(String, bool), String> {
+pub(crate) fn split_electrum_url(raw: &str) -> Result<(String, bool), String> {
     let (scheme, rest) = raw
         .split_once("://")
         .ok_or_else(|| format!("{} is not tcp://host:port or ssl://host:port", quoted(raw)))?;
@@ -758,12 +756,7 @@ fn fetch_config_body(base: &str) -> Result<String, TemplarError> {
     let unreachable = |e: &dyn std::fmt::Display| -> TemplarError {
         TestServerError::Unreachable(format!("{base}: {e}")).into()
     };
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| unreachable(&e))?;
+    let client = crate::http::client(REQUEST_TIMEOUT).map_err(|e| unreachable(&e))?;
     let resp = client
         .get(format!("{base}/api/config"))
         .header(reqwest::header::ACCEPT, "application/json")

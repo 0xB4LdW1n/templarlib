@@ -330,7 +330,7 @@ fn parse_child_number(step: &str) -> Option<bdk_wallet::bitcoin::bip32::ChildNum
 /// a bad key at the next open — leaving a registry entry that could never be
 /// opened again. Call this before anything is written.
 pub fn validate_descriptor_pair(recv: &str, change: &str) -> Result<(), TemplarError> {
-    super::store::check_descriptors(recv, change, Network::Testnet).map_err(|e| {
+    super::store::check_descriptors(recv, change, Network::Testnet4).map_err(|e| {
         BitcoinError::InvalidDescriptor(format!("Multisig descriptor rejected: {e}")).into()
     })
 }

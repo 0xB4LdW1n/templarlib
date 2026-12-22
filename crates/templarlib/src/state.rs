@@ -62,6 +62,8 @@ impl ChainSyncOutcome {
 }
 
 pub struct AppState {
+    pub book_enabled: bool,
+    pub nodes: templar_core::endpoints::DeveloperNodes,
     pub data_dir: PathBuf,
     /// The data folder the *config* knows about: the persisted or default
     /// one, never a `TEMPLAR_DATA_DIR` override. Anything that rewrites the
@@ -371,6 +373,8 @@ impl AppState {
             persisted_data_dir,
             registry,
             asset_registry,
+            book_enabled: true,
+            nodes: Default::default(),
             book_assets: Default::default(),
             liquid_network,
             liquid_network_env_locked,
@@ -420,7 +424,7 @@ impl AppState {
     /// The resolver over this session's test-server profile: every URL and
     /// backend the engine talks to comes from here.
     pub fn endpoints(&self) -> Endpoints<'_> {
-        Endpoints::new(self.test_server.as_ref())
+        Endpoints::new(self.test_server.as_ref()).with_nodes(&self.nodes)
     }
 
     /// The chain backend of the active Liquid network, and its source.
@@ -443,12 +447,12 @@ impl AppState {
     }
 
     /// The test network a wallet opens on now, as wallet summaries name it:
-    /// `regtest` beside a lab's regtest (Bitcoin regtest), else `testnet`.
+    /// `regtest` beside a lab's regtest (Bitcoin regtest), else `testnet4`.
     pub fn wallet_network_label(&self) -> &'static str {
         if self.bitcoin_backend().network == bdk_wallet::bitcoin::Network::Regtest {
             "regtest"
         } else {
-            "testnet"
+            "testnet4"
         }
     }
 
@@ -737,6 +741,8 @@ impl AppState {
             data_dir,
             registry,
             asset_registry: AssetRegistry::with_defaults(),
+            book_enabled: true,
+            nodes: Default::default(),
             book_assets: Default::default(),
             liquid_network: LiquidNetwork::testnet(),
             liquid_network_env_locked: false,

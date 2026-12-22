@@ -152,7 +152,7 @@ pub fn bitcoin_contract(terms: HtlcTerms) -> Result<HtlcContract, TemplarError> 
     let script = htlc_script(&terms)?;
     Ok(HtlcContract {
         chain: CrossChain::Bitcoin,
-        address: Address::p2wsh(&script, Network::Testnet).to_string(),
+        address: Address::p2wsh(&script, Network::Testnet4).to_string(),
         script_hex: hex::encode(script.as_bytes()),
         terms,
     })
@@ -198,7 +198,7 @@ pub fn spend_bitcoin_htlc(
         .map_err(|e| BitcoinError::TxBuildFailed(format!("funding txid: {e}")))?;
     let destination = Address::from_str(&request.destination)
         .map_err(|e| BitcoinError::TxBuildFailed(format!("destination: {e}")))?
-        .require_network(Network::Testnet)
+        .require_network(Network::Testnet4)
         .map_err(|e| BitcoinError::TxBuildFailed(format!("destination network: {e}")))?;
     let claim = request.preimage_hex.is_some();
     let lock_time = if claim {

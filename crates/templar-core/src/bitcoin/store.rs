@@ -1,6 +1,6 @@
 //! Where a Bitcoin wallet keeps its chain state between runs: one SQLite
-//! file per wallet, written by `bdk_wallet`, next to the sled directory
-//! engines 0.5 and older used (`<name>/` → `<name>.sqlite`).
+//! file per wallet in its network directory, using the BDK schema. Only
+//! regtest may inherit indexes from a pre-0.6 sled directory.
 //!
 //! The file is a cache of chain state plus the receive and change indexes
 //! the wallet has handed out; the keys stay in the registry (a signing
@@ -21,16 +21,16 @@
 
 use std::path::{Path, PathBuf};
 
+use super::sqlite::WalletDb;
 use bdk_wallet::bitcoin::Network;
-use bdk_wallet::rusqlite::Connection;
 use bdk_wallet::{CreateParams, KeychainKind, LoadMismatch, PersistedWallet, Wallet};
 
 use crate::error::{BitcoinError, TemplarError};
 
 /// A wallet and the file it is saved to.
 pub(crate) struct Opened {
-    pub wallet: PersistedWallet<Connection>,
-    pub db: Connection,
+    pub wallet: PersistedWallet<WalletDb>,
+    pub db: WalletDb,
 }
 
 /// Why a wallet's file did not open.
@@ -100,26 +100,6 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// Removes a write-ahead log (`-wal`, `-shm`) beside the database `db`
-/// before it opens. The engine never puts a wallet database in WAL mode,
-/// so such files are not its own; and SQLite before 3.54 can hand out
-/// stale memory when it opens a database together with a crafted `-wal`
-/// (RUSTSEC-2026-0459: the SQLite here is the one `bdk_chain`'s rusqlite
-/// 0.31 bundles).
-fn remove_foreign_wal(db: &Path) -> Result<(), OpenError> {
-    for suffix in ["-wal", "-shm"] {
-        let file = with_suffix(db, suffix);
-        if file.exists() {
-            eprintln!(
-                "[bitcoin] removing {}: wallet databases never use a write-ahead log",
-                file.display()
-            );
-            std::fs::remove_file(&file).map_err(|e| failed("Wallet database", e))?;
-        }
-    }
-    Ok(())
-}
-
 fn failed(what: &str, e: impl std::fmt::Display) -> OpenError {
     OpenError::Failed(BitcoinError::InvalidDescriptor(format!("{what}: {e}")).into())
 }
@@ -134,7 +114,6 @@ pub(crate) fn open(
     change: &str,
     network: Network,
 ) -> Result<Opened, OpenError> {
-    remove_foreign_wal(path)?;
     if path.exists() {
         match load(path, recv, change, network) {
             Ok(Some(opened)) => return Ok(opened),
@@ -189,9 +168,14 @@ fn load(
     change: &str,
     network: Network,
 ) -> Result<Option<Opened>, OpenError> {
-    let mut db = Connection::open(path).map_err(|e| failed("Database open failed", e))?;
+    let mut db = WalletDb::open(path).map_err(|e| failed("Database open failed", e))?;
     let change = (recv != change).then(|| change.to_string());
-    let loaded = Wallet::load()
+    let params = Wallet::load();
+    // Kyoto clones the wallet's script index. Match Electrum's recovery
+    // gap so an imported wallet with sparse payments is not undercounted.
+    #[cfg(feature = "experimental-transports")]
+    let params = params.lookahead(super::wallet::STOP_GAP as u32);
+    let loaded = params
         .descriptor(KeychainKind::External, Some(recv.to_string()))
         .descriptor(KeychainKind::Internal, change)
         .check_network(network)
@@ -230,12 +214,11 @@ fn create(
     if tmp.exists() {
         std::fs::remove_file(&tmp).map_err(|e| failed("Wallet database", e))?;
     }
-    remove_foreign_wal(&tmp)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| failed("Wallet database", e))?;
     }
     {
-        let mut db = Connection::open(&tmp).map_err(|e| failed("Database open failed", e))?;
+        let mut db = WalletDb::open(&tmp).map_err(|e| failed("Database open failed", e))?;
         let mut wallet = params(recv, change)
             .network(network)
             .create_wallet(&mut db)
@@ -458,22 +441,6 @@ mod tests {
             open(&path, &[], RECV, CHANGE, Network::Testnet),
             Err(OpenError::Foreign)
         ));
-    }
-
-    /// RUSTSEC-2026-0459: a `-wal` beside a wallet database is not the
-    /// engine's, and never reaches SQLite.
-    #[test]
-    fn a_write_ahead_log_beside_the_database_is_removed_before_it_opens() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = sqlite_path(&dir.path().join("w"));
-        drop(open(&path, &[], RECV, CHANGE, Network::Testnet).unwrap());
-        for suffix in ["-wal", "-shm"] {
-            std::fs::write(with_suffix(&path, suffix), b"crafted").unwrap();
-        }
-        assert!(open(&path, &[], RECV, CHANGE, Network::Testnet).is_ok());
-        assert!(!with_suffix(&path, "-wal").exists());
-        assert!(!with_suffix(&path, "-shm").exists());
-        assert!(files(&dir.path().join("w")).contains(&with_suffix(&path, "-wal")));
     }
 
     #[test]

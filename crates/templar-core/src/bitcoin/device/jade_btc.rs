@@ -69,6 +69,12 @@ impl JadeBitcoin {
     /// blind PIN server, so it needs the network — the same requirement the
     /// Liquid path already has.
     pub fn open(port: &str) -> Result<Self, DeviceError> {
+        if crate::route::tor_enabled() {
+            return Err(DeviceError::NotReady {
+                device: "Jade".into(),
+                detail: "Jade PIN server unavailable over Tor".into(),
+            });
+        }
         let jade = lwk_jade::Jade::from_serial(lwk_common::Network::TestnetLiquid, port, None)
             .map_err(|e| DeviceError::NotReady {
                 device: "Jade".into(),

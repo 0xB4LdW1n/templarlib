@@ -251,14 +251,14 @@ Everything lives under the data directory. Which directory:
 | `registry.enc` | The wallet registry sealed with the vault key: recovery phrases, descriptors, frozen coins, Liquid configs. | sealed |
 | `registry.json` (+ `.bak`, `.tmp`) | The plaintext registry of an install with no vault. Shredded when a vault is set up. A wallet with a recovery phrase cannot be created without a vault. | yes, on legacy installs |
 | `templar_wallet.json` | App config (`data_dir`, last wallet, Liquid network) when the data directory was given explicitly. | no |
-| `bdk_sw_<fingerprint>.sqlite`, `bdk_ms_<wallet id>.sqlite`, `bdk_hw_<wallet id>.sqlite` (hardware, watch-only, air-gap), `bdk_policy_<…>.sqlite` (and their `bitcoin-regtest/` twins) | One SQLite wallet database per Bitcoin wallet and network (`bdk_wallet`: descriptors, revealed addresses, transactions, the chain it last synced). A `.sqlite.broken` beside one is a file that could not be read, set aside; the new one takes the old sled index when there is one, and the next sync fills it in. | no |
-| `bdk_sw_<fingerprint>/` and the other `bdk_*` directories | The sled databases of engines before 0.6. Never written; a new SQLite file takes the last shown receive and change index from them once, so no address is handed out twice. Removed with the wallet. | no |
+| `bdk_sw_<fingerprint>.sqlite`, `bdk_ms_<wallet id>.sqlite`, `bdk_hw_<wallet id>.sqlite` (hardware, watch-only, air-gap), `bdk_policy_<…>.sqlite` under `bitcoin-testnet4/` or `bitcoin-regtest/` | One SQLite wallet database per Bitcoin wallet and network (`bdk_wallet`: descriptors, revealed addresses, transactions, the chain it last synced). A `.sqlite.broken` beside one is a file that could not be read, set aside; the new one takes the old sled index when there is one, and the next sync fills it in. | no |
+| `bdk_sw_<fingerprint>/` and the other `bdk_*` directories | Testnet3 sled and SQLite files at the root are left untouched. Only regtest imports old indexes. | no |
 | LWK cache directories | `Wollet` persistence per network and descriptor; a cache, rebuilt when inconsistent. | no |
 | `peg_orders.json`, `swap_offers.json`, `atomic_swaps.json` | Peg orders (addresses, txids, a peg-in's claim script and derivation index, signed transactions kept until they are seen on chain), the wallet's own LiquiDEX offers, HTLC swap records. | no keys (swap keys and the maker's preimage are re-derived from the seed when needed) |
-| `payjoin/<wallet id>/<session id>.json` (testnet), `bitcoin-regtest/payjoin/…` (regtest) | One payjoin send session each (with `payjoin`): the public session object, the signed Original (the fallback), the fee terms, the crate's sender state (v1: the sender; v2: its event log, with the HPKE reply key that decrypts the receiver's answer), the previewed cancellation (unsigned, then signed once `payjoin_cancel` signed it) with the txids of every cancellation signed, and a revision number. Deleted with the wallet. | no wallet keys; the Original is a signed transaction |
-| `payjoin/<wallet id>/receive/<session id>.json` | One payjoin receive session each: the public session object (with the link), the crate's receiver event log (with the mailbox's HPKE secret key), the sender's signed Original once it passed the checks, the proposal as checked, a revision number. Deleted with the wallet. | no wallet keys; the mailbox key reads that link's messages |
-| `payjoin/<wallet id>/receive/seen_inputs.txt` | The coins received Originals offered (`txid:vout session-id`), kept to refuse a replay; outlives its sessions. | no |
-| `payjoin/<wallet id>/payjoins.txt` | Txids of completed payjoins, sent and received, for `list_activity`'s `payjoin` flag after a session is forgotten. | no |
+| `bitcoin-testnet4/payjoin/<wallet id>/<session id>.json` (testnet), `bitcoin-regtest/payjoin/…` (regtest) | One payjoin send session each (with `payjoin`): the public session object, the signed Original (the fallback), the fee terms, the crate's sender state (v1: the sender; v2: its event log, with the HPKE reply key that decrypts the receiver's answer), the previewed cancellation (unsigned, then signed once `payjoin_cancel` signed it) with the txids of every cancellation signed, and a revision number. Deleted with the wallet. | no wallet keys; the Original is a signed transaction |
+| `bitcoin-testnet4/payjoin/<wallet id>/receive/<session id>.json` | One payjoin receive session each: the public session object (with the link), the crate's receiver event log (with the mailbox's HPKE secret key), the sender's signed Original once it passed the checks, the proposal as checked, a revision number. Deleted with the wallet. | no wallet keys; the mailbox key reads that link's messages |
+| `bitcoin-testnet4/payjoin/<wallet id>/receive/seen_inputs.txt` | The coins received Originals offered (`txid:vout session-id`), kept to refuse a replay; outlives its sessions. | no |
+| `bitcoin-testnet4/payjoin/<wallet id>/payjoins.txt` | Txids of completed payjoins, sent and received, for `list_activity`'s `payjoin` flag after a session is forgotten. | no |
 | `book_assets.json` | The asset registries of the order books this engine has read (ticker, name, precision per asset id), keyed by book origin and network, at most 16; re-checked like a fresh answer when loaded; regtest entries dropped with a lab reset. | no |
 | `hwi/`, `venv/` | An HWI binary or virtualenv a host installed (with `hardware`). | no |
 
@@ -290,15 +290,18 @@ hand) > **default**.
   changes how Liquid testnet is reached. The resolved backend is pinned on
   the open wallet (`LiquidWalletManager::set_chain_backend`), so sync,
   broadcast and LiquiDEX deep checks use it.
-- Bitcoin (`Endpoints::bitcoin_backend`): testnet through Electrum, except
-  beside a lab's Liquid regtest whose `bitcoin_network` is `regtest`:
-  Bitcoin regtest through the lab's Electrum, with its BDK databases under
-  `<data_dir>/bitcoin-regtest/`. Testnet tries `ELECTRUM_URLS` in order
-  (`blackie.c3-soft.com`, then Blockstream's), moving on only when a server
-  does not answer or is not on testnet; a server that answers but lags or
-  cannot broadcast is kept. `TEMPLAR_ELECTRUM_URL` replaces the server of
-  either with one. Keys, descriptors, coin selection and signing are the
-  same on both.
+- Bitcoin (`Endpoints::bitcoin_backend`) uses Testnet4 over TLS at
+  `blackie.c3-soft.com:57010`, then `bitcoin.stagemole.eu:5010` and
+  `mempool.space:40002` if connection or genesis verification fails.
+  Once a scan starts it stays with that server. A joined lab with Bitcoin regtest uses its own
+  Electrum server. `TEMPLAR_ELECTRUM_URL` overrides the endpoint on either
+  network. Every server must return the expected genesis before use.
+  Testnet3 and Testnet4 have identical address prefixes.
+- `bitcoin/sqlite.rs` implements `WalletPersister` with rusqlite 0.42 using
+  the BDK 3.2.1 / bdk_chain 0.23.4 schema. Each change set commits in one
+  transaction. Return to BDK's implementation when it supports the same
+  SQLite version as Arti. The standalone experiment in `experiments/network`
+  is outside the application dependency graph.
 - Order book and HTLC coordination: the order book service
   (`services/orderbook` in templar-protocol): its routes `…/api/book`,
   `…/api/markets`, `POST …/api/offers` (publish), `…/api/atomic-swaps`
@@ -311,11 +314,7 @@ hand) > **default**.
   BitBox through the `hwi` binary (`TEMPLAR_HWI_BIN` overrides the lookup).
 - Peg provider (`Endpoints::peg_provider`): the lab's native Elements peg
   on its own regtest, when its config names `"native"` with complete
-  terms; on Liquid testnet, SideSwap's swap service when the joined lab's
-  config names `"sideswap"` for testnet (the endpoint:
-  `TEMPLAR_SIDESWAP_URL` > SideSwap's testnet default); none otherwise
-  (testnet has no parent chain; a plain regtest has no peg). See
-  [Peg](#peg).
+  terms. Other networks return `PEG_UNAVAILABLE`.
 
 ### Untrusted servers
 
@@ -459,8 +458,7 @@ Bitcoin chain view, claim-evidence checks), `LiquidChain::fed_peg` and
   opened), not counted by another order, in a block on the wallet's own
   chain view and worth at least the quote (on Liquid, read from the synced
   wallet that owns the address); `failed` is taken on SideSwap's word only
-  for a deposit paid from elsewhere. SideSwap's testnet runs on Bitcoin testnet3, the chain of the
-  wallet's default testnet Electrum.
+  for a deposit paid from elsewhere. SideSwap's testnet runs on Bitcoin testnet3, which is why the provider is disabled on Testnet4.
 - **Signing only on request.** `peg_status` / `peg_list` read chains and
   never sign. `peg_fund` and `peg_claim` sign; each signed transaction is
   written to the order before its broadcast and rebroadcast as is on a

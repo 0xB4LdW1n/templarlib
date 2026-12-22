@@ -116,7 +116,7 @@ pub fn normalize_watch_only_descriptors(raw: &str) -> Result<(String, String), T
 
     // One throwaway parse catches everything BDK would otherwise reject at
     // open time (bad keys, wrong network, unsupported script types, …).
-    super::store::check_descriptors(&recv, &change, Network::Testnet)
+    super::store::check_descriptors(&recv, &change, Network::Testnet4)
         .map_err(|e| BitcoinError::InvalidDescriptor(format!("Invalid Bitcoin descriptor: {e}")))?;
 
     Ok((recv, change))

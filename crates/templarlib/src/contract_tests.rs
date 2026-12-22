@@ -242,7 +242,7 @@ fn create_wallet_then_list_wallets_roundtrip() {
     assert_eq!(w["id"], json!(id));
     assert_eq!(w["name"], json!("Contract Test"));
     assert_eq!(w["wallet_type"], json!("singlesig"));
-    assert_eq!(w["network"], json!("testnet"));
+    assert_eq!(w["network"], json!("testnet4"));
     assert_eq!(w["is_watch_only"], json!(false));
     assert_eq!(w["liquid_enabled"], json!(false));
     assert_eq!(w["master_fingerprint"], json!("73c5da0a"));
@@ -2319,7 +2319,7 @@ fn get_test_server_without_a_lab_reports_the_defaults() {
         json!("http://127.0.0.1:3210/api/offers")
     );
     assert_eq!(a["orderbook"]["book"]["source"], json!("default"));
-    assert_eq!(a["bitcoin"]["network"], json!("bitcoin-testnet"));
+    assert_eq!(a["bitcoin"]["network"], json!("bitcoin-testnet4"));
     assert_eq!(a["liquid"]["backend"], json!("electrum"));
     // `check` without a lab asks nothing.
     let v = env.ok("get_test_server", json!({ "check": true }));
@@ -2417,7 +2417,7 @@ fn joining_a_lab_applies_its_regtest_and_order_book_only() {
     assert_eq!(t["backend"], json!("electrum"));
     assert_eq!(t["backend_source"], json!("default"));
     let v = env.ok("get_test_server", json!({}));
-    assert_eq!(v["active"]["bitcoin"]["network"], json!("bitcoin-testnet"));
+    assert_eq!(v["active"]["bitcoin"]["network"], json!("bitcoin-testnet4"));
     assert_eq!(v["active"]["orderbook"]["book"]["source"], json!("profile"));
     env.ok("set_liquid_network", json!({ "network": "regtest" }));
 
@@ -2461,9 +2461,9 @@ fn on_a_labs_regtest_every_network_name_is_regtest() {
     let mut env = TestEnv::new();
     let id = env.create_test_wallet();
     let wallets = env.ok("list_wallets", json!({}));
-    assert_eq!(wallets[0]["network"], json!("testnet"));
+    assert_eq!(wallets[0]["network"], json!("testnet4"));
     let info = env.ok("get_wallet_info", json!({ "wallet_id": id }));
-    assert_eq!(info["network"], json!("Testnet"));
+    assert_eq!(info["network"], json!("Testnet4"));
 
     let (lab, _) = lab_server(&"66".repeat(32));
     env.ok("set_test_server", json!({ "url": lab }));
@@ -2499,9 +2499,9 @@ fn on_a_labs_regtest_every_network_name_is_regtest() {
     // Back on testnet, testnet again.
     env.ok("set_liquid_network", json!({ "network": "testnet" }));
     let dash = env.ok("get_wallet_summary", json!({ "wallet_id": id }));
-    assert_eq!(dash["bitcoin_network"], json!("bitcoin-testnet"));
+    assert_eq!(dash["bitcoin_network"], json!("bitcoin-testnet4"));
     let wallets = env.ok("list_wallets", json!({}));
-    assert_eq!(wallets[0]["network"], json!("testnet"));
+    assert_eq!(wallets[0]["network"], json!("testnet4"));
 }
 
 /// A wallet created and opened on testnet BEFORE the engine joins a lab
@@ -2633,7 +2633,7 @@ fn a_wallet_created_before_joining_a_lab_reopens_on_the_labs_chains() {
         .unwrap()
         .to_string();
     assert!(testnet_btc.starts_with("tb1"), "{testnet_btc}");
-    let testnet_db: Vec<_> = std::fs::read_dir(&env.dir)
+    let testnet_db: Vec<_> = std::fs::read_dir(env.dir.join("bitcoin-testnet4"))
         .unwrap()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().to_string())
@@ -2642,7 +2642,7 @@ fn a_wallet_created_before_joining_a_lab_reopens_on_the_labs_chains() {
     assert_eq!(testnet_db.len(), 1, "{testnet_db:?}");
     {
         let b = env.state.bitcoin.as_ref().unwrap();
-        assert_eq!(b.network(), bdk_wallet::bitcoin::Network::Testnet);
+        assert_eq!(b.network(), bdk_wallet::bitcoin::Network::Testnet4);
     }
 
     let (lab, _slot) = lab_server(&"66".repeat(32));
@@ -2677,7 +2677,11 @@ fn a_wallet_created_before_joining_a_lab_reopens_on_the_labs_chains() {
     // Its own database under bitcoin-regtest/, the testnet one untouched.
     let regtest_db = env.dir.join("bitcoin-regtest").join(&testnet_db[0]);
     assert!(regtest_db.is_file(), "{regtest_db:?}");
-    assert!(env.dir.join(&testnet_db[0]).is_file());
+    assert!(env
+        .dir
+        .join("bitcoin-testnet4")
+        .join(&testnet_db[0])
+        .is_file());
     let liq = env.state.liquid.as_ref().unwrap();
     assert!(liq.network().unwrap().is_regtest());
     let lbtc = env.ok(
@@ -3438,16 +3442,18 @@ fn native_peg_orders_have_the_contract_shape() {
 }
 
 #[test]
-fn sideswap_serves_testnet_only_when_the_lab_names_it() {
+fn sideswap_cannot_be_enabled_by_a_profile_without_a_verified_bitcoin_chain() {
     let mut env = TestEnv::new();
     let lab = offline_lab_server();
     env.ok("set_test_server", json!({ "url": lab }));
-    // The lab's regtest has the native peg; its testnet block names
-    // SideSwap, which serves Liquid testnet (no chain is contacted here).
+    // A profile may name SideSwap but cannot prove the Bitcoin chain.
     env.ok("set_liquid_network", json!({ "network": "testnet" }));
     let net = env.ok("get_liquid_network", json!({}));
-    assert_eq!(net["peg_provider"], json!("sideswap"));
-    assert!(net["peg_unavailable_reason"].is_null());
+    assert!(net["peg_provider"].is_null());
+    assert!(net["peg_unavailable_reason"]
+        .as_str()
+        .unwrap()
+        .contains("Testnet4"));
     env.ok("clear_test_server", json!({}));
     let net = env.ok("get_liquid_network", json!({}));
     assert!(net["peg_provider"].is_null());
@@ -3638,6 +3644,17 @@ fn swap_env(coordinator: &str, mnemonic: &str) -> (TestEnv, String) {
     (env, created["id"].as_str().unwrap().to_string())
 }
 
+/// Exercise the old coordinator checks with a Testnet3 test wallet only.
+fn legacy_swap_env(coordinator: &str, mnemonic: &str) -> (TestEnv, String) {
+    let (mut env, id) = swap_env(coordinator, mnemonic);
+    env.ok("open_wallet", json!({"wallet_id":id}));
+    let mut legacy = env.state.bitcoin_backend();
+    legacy.network = bdk_wallet::bitcoin::Network::Testnet;
+    env.state.bitcoin =
+        Some(templar_core::WalletManager::new_on(&legacy, &env.dir, mnemonic).unwrap());
+    (env, id)
+}
+
 #[test]
 fn a_lying_htlc_coordinator_cannot_redirect_a_swap_payment() {
     use templar_core::{
@@ -3645,7 +3662,7 @@ fn a_lying_htlc_coordinator_cannot_redirect_a_swap_payment() {
     };
     let row = std::sync::Arc::new(std::sync::Mutex::new(Value::Null));
     let coordinator = mock_coordinator(row.clone());
-    let (mut maker, maker_id) = swap_env(&coordinator, MNEMONIC);
+    let (mut maker, maker_id) = legacy_swap_env(&coordinator, MNEMONIC);
     let created = maker.ok(
         "atomic_swap_create",
         json!({
@@ -3744,7 +3761,7 @@ fn a_lying_htlc_coordinator_cannot_redirect_a_swap_payment() {
             r["state"][k] = Value::Null;
         }
     }
-    let (mut taker, taker_id) = swap_env(
+    let (mut taker, taker_id) = legacy_swap_env(
         &coordinator,
         "legal winner thank year wave sausage worth useful legal winner thank yellow",
     );
@@ -3798,22 +3815,28 @@ fn atomic_swap_list_is_empty_on_a_labs_regtest_and_touches_nothing() {
 }
 
 #[test]
-fn atomic_swap_list_survives_a_record_the_book_does_not_know() {
+fn testnet3_swaps_are_read_only_without_contacting_the_book() {
     use crate::test_http::{MockHttp, Reply};
-    let book = MockHttp::start(|_| Reply::json(404, r#"{"error":"Unknown atomic swap: 1"}"#));
+    let book = MockHttp::start(|_| Reply::json(404, "{}"));
     let (mut env, id) = swap_env(&book.url, MNEMONIC);
     let path = env.dir.join("atomic_swaps.json");
     std::fs::write(&path, legacy_swap_store(&id)).unwrap();
-    // The owner's bug: `Order book HTTP 404: Unknown atomic swap: 1` for the
-    // whole list. Now the legacy record (no terms: nothing to act on) is
-    // left out and kept.
     let listed = env.ok("atomic_swap_list", json!({ "wallet_id": id }));
-    assert_eq!(listed, json!([]));
+    assert_eq!(listed[0]["availability"], "testnet3_read_only");
+    for method in [
+        "atomic_swap_join",
+        "atomic_swap_fund",
+        "atomic_swap_claim",
+        "atomic_swap_refund",
+    ] {
+        let err = env.err(method, json!({"wallet_id": id, "offer_id": 1}));
+        assert!(err.contains("Testnet4"), "{err}");
+    }
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         legacy_swap_store(&id)
     );
-    assert_eq!(book.requests()[0].target, "/api/atomic-swaps/1");
+    assert!(book.requests().is_empty());
 
     // A record that kept its terms is listed, with why it is not live.
     let coordinator = format!("{}/api/atomic-swaps", book.url);
@@ -3852,7 +3875,8 @@ fn atomic_swap_list_survives_a_record_the_book_does_not_know() {
             "coordinator",
         ],
     );
-    assert_eq!(row["availability"], json!("not_on_this_book"));
+    assert_eq!(row["availability"], json!("testnet3_read_only"));
+    assert!(book.requests().is_empty());
     assert_eq!(row["row"]["status"], json!("unavailable"));
     assert_eq!(row["next_action"], json!("wait"));
     assert_eq!(row["row"]["state"]["offered_amount_sats"], json!(50000));
@@ -7256,6 +7280,7 @@ mod payjoin_send {
     fn original_of(env: &TestEnv, wallet_id: &str, session: &Value) -> BdkPsbt {
         let path = env
             .dir
+            .join("bitcoin-testnet4")
             .join("payjoin")
             .join(wallet_id)
             .join(format!("{}.json", session["id"].as_str().unwrap()));
@@ -7604,6 +7629,7 @@ mod payjoin_send {
         // On disk under the Bitcoin data root, and listed.
         let file = env
             .dir
+            .join("bitcoin-testnet4")
             .join("payjoin")
             .join(&id)
             .join(format!("{sid}.json"));
@@ -8516,6 +8542,7 @@ mod payjoin_send {
 
     fn session_file(env: &TestEnv, wallet_id: &str, sid: &str) -> PathBuf {
         env.dir
+            .join("bitcoin-testnet4")
             .join("payjoin")
             .join(wallet_id)
             .join(format!("{sid}.json"))
@@ -9316,7 +9343,7 @@ mod payjoin_send {
         no_network(&mut env);
         let payee = Payee::new();
         start_v1(&mut env, &id, &payee);
-        let dir = env.dir.join("payjoin").join(&id);
+        let dir = env.dir.join("bitcoin-testnet4").join("payjoin").join(&id);
         assert!(dir.exists());
         env.ok("delete_wallet", json!({ "wallet_id": id }));
         assert!(!dir.exists());
@@ -9938,6 +9965,7 @@ mod payjoin_send {
 
         fn file_of(env: &TestEnv, wallet_id: &str, s: &Value) -> PathBuf {
             env.dir
+                .join("bitcoin-testnet4")
                 .join("payjoin")
                 .join(wallet_id)
                 .join("receive")
@@ -11196,13 +11224,30 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
-/// A data directory written by engine 0.5.0 (`tests/fixtures/datadir-0.5.0`,
-/// made by [`make_reference_data_dir`]: test keys, a test vault) opens with
-/// this engine, and no wallet hands out again an address it already showed.
+/// Keep the test registry and keys, but never import indexes from Testnet3.
 #[test]
-fn a_data_directory_from_engine_0_5_keeps_its_shown_addresses() {
+fn old_software_watch_only_and_multisig_wallets_start_fresh_on_testnet4() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/datadir-0.5.0");
     let dir = tempfile::tempdir().unwrap();
     copy_dir(&fixture, dir.path());
-    check_reference(dir.path().to_path_buf());
+    let reference: Value =
+        serde_json::from_slice(&std::fs::read(fixture.join("reference.json")).unwrap()).unwrap();
+    let mut env = TestEnv::kept(dir.path().to_path_buf());
+    for (id, wallet) in reference["wallets"].as_object().unwrap() {
+        env.ok("open_wallet", json!({ "wallet_id": id }));
+        let shown = show_receive_addresses(&mut env, id, 1);
+        assert_eq!(shown[0]["index"], 0, "{}", wallet["name"]);
+        assert_eq!(shown[0]["address"], wallet["shown"][0]["address"]);
+        assert_eq!(shown[1]["index"], 1);
+        assert_eq!(
+            env.state.bitcoin.as_ref().unwrap().network(),
+            bdk_wallet::bitcoin::Network::Testnet4
+        );
+    }
+    drop(env);
+    let mut env = TestEnv::kept(dir.path().to_path_buf());
+    for id in reference["wallets"].as_object().unwrap().keys() {
+        env.ok("open_wallet", json!({ "wallet_id": id }));
+        assert_eq!(show_receive_addresses(&mut env, id, 0)[0]["index"], 1);
+    }
 }

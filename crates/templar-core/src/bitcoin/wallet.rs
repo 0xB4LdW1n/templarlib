@@ -8,6 +8,7 @@
 //! [`WalletManager::apply_sync`] run under it, [`BitcoinSyncRequest::fetch`]
 //! (the network) without it.
 
+use super::sqlite::WalletDb;
 use bdk_electrum::electrum_client::{self, ElectrumApi};
 use bdk_electrum::BdkElectrumClient;
 use bdk_wallet::bitcoin::bip32::{DerivationPath, Xpriv, Xpub};
@@ -22,7 +23,6 @@ use bdk_wallet::chain::ChainPosition;
 use bdk_wallet::descriptor::IntoWalletDescriptor;
 use bdk_wallet::keys::bip39::Mnemonic;
 use bdk_wallet::keys::{DerivableKey, ExtendedKey};
-use bdk_wallet::rusqlite::Connection;
 use bdk_wallet::signer::SignersContainer;
 use bdk_wallet::{
     AddressInfo, Balance, KeychainKind, LocalOutput, PersistedWallet, SignOptions, TxBuilder,
@@ -159,15 +159,13 @@ pub fn cancel_floor(replaced_fee: u64, replaced_vsize: usize, vsize: usize) -> u
     by_increment.max(by_rate)
 }
 
-/// Electrum servers for Bitcoin testnet, in the order they are tried: the
-/// next one only when the one before does not answer or is not on testnet
-/// ([`electrum_for`]). Both have a certificate valid for their host, which
-/// the engine checks. `TEMPLAR_ELECTRUM_URL` replaces the list with one
-/// server. Blockstream's, the only one until 2026-12, came second when its
-/// node stopped broadcasting and following the chain.
-pub const ELECTRUM_URLS: [&str; 2] = [
-    "ssl://blackie.c3-soft.com:57006",
-    "ssl://electrum.blockstream.info:60002",
+/// Bitcoin Testnet4 only. Even a custom server must pass the genesis check.
+// Verified against the Testnet4 genesis. The first two also passed a
+// full scan through Arti. A manual override always disables this list.
+pub const ELECTRUM_URLS: [&str; 3] = [
+    "ssl://blackie.c3-soft.com:57010",
+    "ssl://bitcoin.stagemole.eu:5010",
+    "ssl://mempool.space:40002",
 ];
 
 /// Environment override of the Bitcoin Electrum server.
@@ -197,9 +195,7 @@ pub struct BitcoinBackend {
 }
 
 impl BitcoinBackend {
-    /// Bitcoin testnet through [`ELECTRUM_URLS`], or through the one server
-    /// `TEMPLAR_ELECTRUM_URL` names — what every wallet ran on before
-    /// regtest existed.
+    /// Bitcoin Testnet4 through [`ELECTRUM_URLS`] or `TEMPLAR_ELECTRUM_URL`.
     pub fn testnet_default() -> Self {
         Self::testnet_with(electrum_env_override())
     }
@@ -214,7 +210,7 @@ impl BitcoinBackend {
             ),
         };
         Self {
-            network: Network::Testnet,
+            network: Network::Testnet4,
             electrum_url: first,
             electrum_fallbacks: rest,
         }
@@ -235,23 +231,18 @@ impl BitcoinBackend {
             .chain(self.electrum_fallbacks.iter().map(String::as_str))
     }
 
-    /// `bitcoin-testnet` | `bitcoin-regtest`.
+    /// `bitcoin-testnet4` | `bitcoin-regtest` (legacy `bitcoin-testnet`).
     pub fn network_name(&self) -> &'static str {
         match self.network {
             Network::Regtest => "bitcoin-regtest",
+            Network::Testnet4 => "bitcoin-testnet4",
             _ => "bitcoin-testnet",
         }
     }
 
-    /// Where this network's wallet databases live under the data directory:
-    /// the directory itself on testnet (unchanged from before regtest), a
-    /// `bitcoin-regtest/` subdirectory on regtest, so the two never share a
-    /// database.
+    /// Keep BDK and Payjoin apart from the old Testnet3 files in the root.
     pub fn data_root(&self, data_dir: &Path) -> PathBuf {
-        match self.network {
-            Network::Testnet => data_dir.to_path_buf(),
-            _ => data_dir.join(self.network_name()),
-        }
+        data_dir.join(self.network_name())
     }
 }
 
@@ -265,18 +256,13 @@ type Electrum = BdkElectrumClient<electrum_client::Client>;
 /// UTXOs at 5, 122, 123). A freshly imported watch-only wallet rescans from
 /// scratch and would stop at the first 20-address gap, silently showing a
 /// partial balance. 200 covers that legacy inflation with margin.
-const STOP_GAP: usize = 200;
+pub(super) const STOP_GAP: usize = 200;
 
 /// Addresses asked about in one Electrum request.
 const BATCH_SIZE: usize = 10;
 
 fn make_electrum_client(url: &str) -> Result<Electrum, TemplarError> {
-    let config = electrum_client::ConfigBuilder::new()
-        .retry(3)
-        .timeout(Some(std::time::Duration::from_secs(5)))
-        .validate_domain(true)
-        .build();
-    electrum_client::Client::from_config(url, config)
+    crate::route::electrum(url, std::time::Duration::from_secs(5), 3, true)
         .map(BdkElectrumClient::new)
         .map_err(|e| BitcoinError::SyncFailed(format!("Electrum connection failed: {e}")).into())
 }
@@ -299,6 +285,7 @@ pub fn require_genesis(network: Network, got: &str) -> Result<(), String> {
     if !got.eq_ignore_ascii_case(&want) {
         let name = match network {
             Network::Regtest => "Bitcoin regtest",
+            Network::Testnet4 => "Bitcoin testnet4",
             _ => "Bitcoin testnet",
         };
         return Err(format!(
@@ -319,10 +306,7 @@ fn electrum_for(backend: &BitcoinBackend) -> Result<Electrum, TemplarError> {
         match electrum_at(url, backend.network) {
             Ok(client) => return Ok(client),
             Err(e) => {
-                eprintln!(
-                    "[bitcoin] Electrum server {} unusable, trying the next: {e}",
-                    n + 1
-                );
+                eprintln!("[bitcoin] Electrum server {} unusable: {e}", n + 1);
                 first_err.get_or_insert(e);
             }
         }
@@ -390,6 +374,8 @@ impl Signers {
 /// What a sync asks the Electrum server, built under the engine lock by
 /// [`WalletManager::sync_request`]. [`Self::fetch`] is the network part.
 pub struct BitcoinSyncRequest {
+    #[cfg(feature = "block-filters")]
+    filters: Option<Result<Box<super::filters::Request>, String>>,
     instance: u64,
     backend: BitcoinBackend,
     /// Every keychain from index 0, until [`STOP_GAP`] unused addresses.
@@ -406,6 +392,17 @@ pub struct BitcoinSyncUpdate {
     revealed: Update,
 }
 
+#[cfg(any(feature = "experimental-transports", feature = "block-filters"))]
+impl BitcoinSyncUpdate {
+    pub fn from_filters(instance: u64, full: Update) -> Self {
+        Self {
+            instance,
+            full,
+            revealed: Update::default(),
+        }
+    }
+}
+
 impl BitcoinSyncRequest {
     /// The wallet this request was built for ([`WalletManager::instance`]).
     pub fn instance(&self) -> u64 {
@@ -420,11 +417,52 @@ impl BitcoinSyncRequest {
     /// Asks the server. Touches no wallet, so it runs without the engine
     /// lock; every connection carries the 5 s socket timeout.
     pub fn fetch(self) -> Result<BitcoinSyncUpdate, TemplarError> {
+        #[cfg(feature = "block-filters")]
+        if let Some(request) = self.filters {
+            return request
+                .and_then(|request| request.fetch(self.instance))
+                .map_err(|why| BitcoinError::SyncFailed(why).into());
+        }
         // Connect on demand: the wallet must open (and derive addresses)
         // fully offline, so the Electrum connection only exists while
         // syncing. A fresh connection per sync also survives servers
         // dropping idle links.
         let client = electrum_for(&self.backend)?;
+        self.fetch_with(client)
+    }
+
+    /// A transport supplies a connected stream. TLS, genesis verification
+    /// and the wallet instance check stay in the engine. No direct retries.
+    #[cfg(feature = "experimental-transports")]
+    pub fn fetch_with_transport(
+        self,
+        connect: impl FnOnce(&str, u16) -> std::io::Result<std::net::TcpStream>,
+    ) -> Result<BitcoinSyncUpdate, String> {
+        use electrum_client::raw_client::{ElectrumSslStream, RawClient};
+        let endpoint = self
+            .backend
+            .electrum_url
+            .strip_prefix("ssl://")
+            .ok_or("Transport sync requires an SSL Electrum endpoint")?;
+        let (host, port) = endpoint.rsplit_once(':').ok_or("missing Electrum port")?;
+        let port = port.parse::<u16>().map_err(|_| "invalid Electrum port")?;
+        let stream = connect(host, port).map_err(|e| e.to_string())?;
+        let client =
+            RawClient::<ElectrumSslStream>::new_ssl_from_stream((host, port), true, stream, None)
+                .map_err(|e| e.to_string())?;
+        let hash = client
+            .block_header(0)
+            .map_err(|e| e.to_string())?
+            .block_hash();
+        require_genesis(self.backend.network, &hash.to_string())?;
+        self.fetch_with(BdkElectrumClient::new(client))
+            .map_err(|e| e.to_string())
+    }
+
+    fn fetch_with<E: ElectrumApi>(
+        self,
+        client: BdkElectrumClient<E>,
+    ) -> Result<BitcoinSyncUpdate, TemplarError> {
         let full = client
             .full_scan(self.full, STOP_GAP, BATCH_SIZE, true)
             .map_err(|e| BitcoinError::SyncFailed(e.to_string()))?;
@@ -458,9 +496,9 @@ const TX_VERSION: Version = Version::ONE;
 /// sync ([`BitcoinSyncRequest::fetch`]) or a broadcast, never at
 /// construction.
 pub struct WalletManager {
-    pub wallet: PersistedWallet<Connection>,
+    pub wallet: PersistedWallet<WalletDb>,
     /// The wallet's SQLite file ([`super::store`]).
-    db: Connection,
+    db: WalletDb,
     signers: Signers,
     instance: u64,
     /// Receive descriptor without checksum — used for HWI verify-on-device.
@@ -606,7 +644,7 @@ pub fn refuse_frozen_inputs(psbt: &Psbt, frozen: &BTreeSet<String>) -> Result<()
 /// The receive address of a keychain the way BDK 0.30 handed it out
 /// (`AddressIndex::LastUnused`): the last one revealed while nothing has
 /// paid it, otherwise the next.
-fn last_unused(wallet: &mut PersistedWallet<Connection>, keychain: KeychainKind) -> AddressInfo {
+fn last_unused(wallet: &mut PersistedWallet<WalletDb>, keychain: KeychainKind) -> AddressInfo {
     match wallet.derivation_index(keychain) {
         Some(index) if !wallet.spk_index().is_used(keychain, index) => {
             wallet.peek_address(keychain, index)
@@ -626,14 +664,20 @@ impl WalletManager {
         recv: &str,
         change: &str,
         network: Network,
-    ) -> Result<(PersistedWallet<Connection>, Connection, Signers), OpenError> {
+    ) -> Result<(PersistedWallet<WalletDb>, WalletDb, Signers), OpenError> {
         let signers = Signers::from_descriptors(recv, change).map_err(OpenError::Failed)?;
+        // No sled-era wallet ever ran on Testnet4.
+        let legacy = if network == Network::Testnet4 {
+            &[][..]
+        } else {
+            legacy
+        };
         let opened = store::open(&store::sqlite_path(base), legacy, recv, change, network)?;
         Ok((opened.wallet, opened.db, signers))
     }
 
     fn assemble(
-        (wallet, db, signers): (PersistedWallet<Connection>, Connection, Signers),
+        (wallet, db, signers): (PersistedWallet<WalletDb>, WalletDb, Signers),
         receive_descriptor: Option<String>,
         pub_info: Option<WalletPubInfo>,
         is_multisig: bool,
@@ -931,6 +975,8 @@ impl WalletManager {
     pub fn sync_request(&self) -> BitcoinSyncRequest {
         let now = unix_now();
         BitcoinSyncRequest {
+            #[cfg(feature = "block-filters")]
+            filters: super::filters::prepare(&self.wallet),
             instance: self.instance,
             backend: self.backend.clone(),
             full: self.wallet.start_full_scan_at(now).build(),
@@ -2399,10 +2445,51 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[ignore = "uses a public Testnet4 Electrum server with a disposable wallet"]
+    fn live_testnet4_sync_and_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = crate::derivation::generate_mnemonic_phrase(12).unwrap();
+        let mut wallet = WalletManager::new(dir.path(), &seed).unwrap();
+        let address = wallet.get_new_address().unwrap().address;
+        wallet.sync().unwrap();
+        let tip = wallet.get_tip_height();
+        assert!(tip > 0);
+        eprintln!("Testnet4 tip: {tip}");
+        drop(wallet);
+        let mut wallet = WalletManager::new(dir.path(), &seed).unwrap();
+        assert_eq!(wallet.get_tip_height(), tip);
+        assert_eq!(wallet.get_new_address().unwrap().address, address);
+    }
+
+    #[test]
+    fn testnet4_refuses_a_testnet3_server_before_sync_or_broadcast() {
+        let backend = BitcoinBackend::testnet_with(Some(mock_electrum(Network::Testnet)));
+        assert_eq!(backend.network, Network::Testnet4);
+        assert_eq!(
+            genesis_hash_hex(backend.network),
+            "00000000da84f2bafbbc53dee25a72ae507ff4914b867c565be350b0da8bf043"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut wallet = WalletManager::new_on(&backend, dir.path(), ABANDON).unwrap();
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![],
+            output: vec![],
+        };
+        for error in [
+            wallet.sync().unwrap_err().to_string(),
+            wallet.broadcast(tx).unwrap_err().to_string(),
+        ] {
+            assert!(error.contains("not on Bitcoin testnet4"), "{error}");
+        }
+    }
+
+    #[test]
     fn testnet_tries_its_servers_in_order_unless_the_environment_names_one() {
         let b = BitcoinBackend::testnet_with(None);
         assert_eq!(b.electrum_urls().collect::<Vec<_>>(), ELECTRUM_URLS);
-        assert_eq!(b.electrum_url, "ssl://blackie.c3-soft.com:57006");
+        assert_eq!(b.electrum_url, "ssl://blackie.c3-soft.com:57010");
         let b = BitcoinBackend::testnet_with(Some("ssl://own.example:50002".into()));
         assert_eq!(
             b.electrum_urls().collect::<Vec<_>>(),
@@ -2491,9 +2578,9 @@ pub(crate) mod tests {
 
     /// A manager over a wallet kept in memory, for `recv` / `change`.
     fn in_memory(recv: &str, change: &str) -> WalletManager {
-        let mut db = Connection::open_in_memory().unwrap();
+        let mut db = WalletDb::open_in_memory().unwrap();
         let wallet = bdk_wallet::Wallet::create(recv.to_string(), change.to_string())
-            .network(Network::Testnet)
+            .network(Network::Testnet4)
             .create_wallet(&mut db)
             .unwrap();
         let signers = Signers::from_descriptors(recv, change).unwrap();
@@ -2928,10 +3015,13 @@ pub(crate) mod tests {
     #[test]
     fn the_receive_address_survives_a_restart() {
         let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("bdk_sw_73c5da0a.sqlite");
+        std::fs::write(&old, b"Testnet3 sentinel").unwrap();
         let shown = WalletManager::new(dir.path(), MN_A)
             .unwrap()
             .get_new_address()
             .unwrap();
+        assert_eq!(std::fs::read(old).unwrap(), b"Testnet3 sentinel");
         assert_eq!(shown.index, 0);
         let mut w = WalletManager::new(dir.path(), MN_A).unwrap();
         assert_eq!(w.get_new_address().unwrap().address, shown.address);
@@ -2939,7 +3029,10 @@ pub(crate) mod tests {
         drop(w);
         let mut w = WalletManager::new(dir.path(), MN_A).unwrap();
         assert_eq!(w.get_new_address().unwrap().index, 1);
-        assert!(dir.path().join("bdk_sw_73c5da0a.sqlite").exists());
+        assert!(dir
+            .path()
+            .join("bitcoin-testnet4/bdk_sw_73c5da0a.sqlite")
+            .exists());
     }
 
     fn setup_2of2(xpubs: Vec<String>) -> MultisigSetupInfo {
@@ -2993,8 +3086,8 @@ pub(crate) mod tests {
             w1.get_new_address().unwrap().address,
             w2.get_new_address().unwrap().address
         );
-        assert!(dir.join("bdk_ms_wallet-1.sqlite").exists());
-        assert!(dir.join("bdk_ms_wallet-2.sqlite").exists());
+        assert!(dir.join("bitcoin-testnet4/bdk_ms_wallet-1.sqlite").exists());
+        assert!(dir.join("bitcoin-testnet4/bdk_ms_wallet-2.sqlite").exists());
     }
 
     /// An engine on BDK 0.30 left `index` as the last receive index of the
@@ -3008,11 +3101,9 @@ pub(crate) mod tests {
         db.flush().unwrap();
     }
 
-    /// A multisig new to this engine carries on from its own old directory,
-    /// else from the name-keyed one older builds used, which may be another
-    /// wallet's: then it only skips addresses.
+    /// The two Testnet3 sled layouts must not advance a Testnet4 wallet.
     #[test]
-    fn a_multisig_continues_from_its_own_old_directory_else_the_name_keyed_one() {
+    fn testnet4_ignores_both_old_multisig_directories() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
         let first = multisig_profile("My Multisig Wallet", [MN_A, MN_B]);
@@ -3029,11 +3120,11 @@ pub(crate) mod tests {
         );
 
         let mut w1 = WalletManager::from_multisig_profile(dir, &first, "wallet-1").unwrap();
-        assert_eq!(w1.get_new_address().unwrap().index, 3);
+        assert_eq!(w1.get_new_address().unwrap().index, 0);
         let mut w2 = WalletManager::from_multisig_profile(dir, &second, "wallet-2").unwrap();
-        assert_eq!(w2.get_new_address().unwrap().index, 1);
-        assert!(dir.join("bdk_ms_wallet-1.sqlite").exists());
-        assert!(dir.join("bdk_ms_wallet-2.sqlite").exists());
+        assert_eq!(w2.get_new_address().unwrap().index, 0);
+        assert!(dir.join("bitcoin-testnet4/bdk_ms_wallet-1.sqlite").exists());
+        assert!(dir.join("bitcoin-testnet4/bdk_ms_wallet-2.sqlite").exists());
     }
 
     #[test]

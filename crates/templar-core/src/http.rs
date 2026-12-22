@@ -20,8 +20,15 @@ const MAX_EXCERPT_CHARS: usize = 240;
 /// A client with no redirects, a connect bound and `timeout` for the whole
 /// request.
 pub fn client(timeout: Duration) -> Result<Client, String> {
-    Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
+    let mut builder = Client::builder().connect_timeout(CONNECT_TIMEOUT);
+    if let Some(proxy) = crate::route::http_proxy()? {
+        builder = builder
+            .https_only(true)
+            .proxy(proxy)
+            .http1_only()
+            .connect_timeout(timeout.min(Duration::from_secs(25)));
+    }
+    builder
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -33,6 +40,9 @@ pub fn client(timeout: Duration) -> Result<Client, String> {
 /// only the target's host and port and the TLS session is end to end.
 /// HTTP/1 only, as a tunnel needs. The system's proxy settings are not read.
 pub fn client_through(timeout: Duration, proxy: &str) -> Result<Client, String> {
+    if crate::route::tor_enabled() {
+        return Err("Nested relay unavailable in Tor mode".into());
+    }
     let proxy = reqwest::Proxy::all(proxy).map_err(|e| error_text(&e))?;
     Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
@@ -42,6 +52,61 @@ pub fn client_through(timeout: Duration, proxy: &str) -> Result<Client, String> 
         .http1_only()
         .build()
         .map_err(|e| error_text(&e))
+}
+
+/// Fetch public directory keys through the HTTPS relay, even under Tor.
+/// Keep TLS for *both* hosts. Only the relay's TCP endpoint changes.
+#[cfg(feature = "block-filters")]
+pub fn keys_via_tor(
+    proxy: &str,
+    url: &str,
+    accept: &str,
+    max_bytes: u64,
+) -> Result<RawAnswer, String> {
+    use std::net::Ipv4Addr;
+    let route = crate::route::current().ok_or("Tor unavailable")?;
+    let mut relay = reqwest::Url::parse(proxy).map_err(|_| "Invalid relay")?;
+    if relay.scheme() != "https" || !relay.username().is_empty() || relay.password().is_some() {
+        return Err("HTTPS relay required".into());
+    }
+    let host = relay.domain().ok_or("Relay hostname required")?.to_owned();
+    let port = relay.port().unwrap_or(443);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .map_err(|_| "Tor runtime unavailable")?;
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))
+        .map_err(|_| "Tor bridge unavailable")?;
+    let addr = listener
+        .local_addr()
+        .map_err(|_| "Tor bridge unavailable")?;
+    relay
+        .set_port(Some(addr.port()))
+        .map_err(|_| "Invalid relay port")?;
+    let relay_host = host.clone();
+    runtime.spawn(async move {
+        if let Ok((mut local, _)) = listener.accept().await {
+            if let Ok(mut remote) = route.tunnel(&relay_host, port).await {
+                let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
+            }
+        }
+    });
+    let client = Client::builder()
+        .https_only(true)
+        .http1_only()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(25))
+        .resolve(&host, addr)
+        .proxy(reqwest::Proxy::all(relay).map_err(|e| error_text(&e))?)
+        .build()
+        .map_err(|e| error_text(&e))?;
+    send_bytes(
+        client.get(url).header(reqwest::header::ACCEPT, accept),
+        max_bytes,
+    )
 }
 
 /// A reqwest error without the URL it was about.

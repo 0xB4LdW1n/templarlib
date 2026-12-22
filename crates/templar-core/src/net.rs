@@ -99,6 +99,9 @@ pub fn connect(
     deadline: &Deadline,
     max_connect: Duration,
 ) -> io::Result<DeadlineStream> {
+    if crate::route::tor_enabled() {
+        return Err(io::Error::other("Direct sockets unavailable in Tor mode"));
+    }
     let host = host.trim_matches(['[', ']']);
     let mut last = io::Error::new(io::ErrorKind::NotFound, format!("cannot resolve {host}"));
     for addr in (host, port).to_socket_addrs()? {

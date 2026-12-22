@@ -619,6 +619,12 @@ pub fn list_mine(state: &AppState, wallet_id: &str) -> Result<Vec<MyAtomicSwap>,
     if !available_on(&state.liquid_network) {
         return Ok(Vec::new());
     }
+    if on_testnet4(state) {
+        let store = load_store(state)?;
+        return Ok(store.readable().filter(|s| s.wallet_id == wallet_id).map(|local| {
+            not_live(state, local, "testnet3_read_only", "Bitcoin Testnet3 swap (read only). Use the previous wallet version to settle it.".into())
+        }).collect());
+    }
     list_against(state, wallet_id, &api(state))
 }
 
@@ -1316,9 +1322,22 @@ fn contract(chain: &str, terms: HtlcTerms) -> Result<templar_core::HtlcContract,
     .map_err(|e| e.to_string())
 }
 
+// The v1 coordinator does not distinguish Testnet3 and Testnet4.
+fn on_testnet4(state: &AppState) -> bool {
+    state
+        .bitcoin
+        .as_ref()
+        .map(|b| b.network())
+        .unwrap_or_else(|| state.bitcoin_backend().network)
+        == BitcoinNetwork::Testnet4
+}
+
 fn require_testnet_software(state: &AppState, wallet_id: &str) -> Result<(), String> {
     if state.liquid_network.name() != NETWORK {
         return Err("Cross-chain swaps v1 require Liquid testnet".into());
+    }
+    if on_testnet4(state) {
+        return Err("BTC–Liquid swaps are unavailable on Bitcoin Testnet4.".into());
     }
     let entry = state.registry.find(wallet_id).ok_or("Wallet not found")?;
     if !matches!(entry.profile, WalletProfile::Software { .. }) {

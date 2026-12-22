@@ -262,6 +262,9 @@ pub struct ElementsRpcBackend {
 
 impl ElementsRpcBackend {
     pub fn new(url: &str, user: &str, pass: &str) -> Result<Self, TemplarError> {
+        if crate::route::tor_enabled() {
+            return Err(sync_err("elements rpc", "Unavailable in Tor mode"));
+        }
         let auth = Auth::UserPass(user.to_string(), pass.to_string());
         let url = url.trim_end_matches('/').to_string();
         let client =
@@ -593,6 +596,70 @@ pub struct LiquidChain {
 enum Backend<'a> {
     Rpc(std::sync::MutexGuard<'a, ElementsRpcBackend>),
     Electrum(Box<ElectrumClient>),
+    Tor(Box<TorElectrum>),
+}
+
+// LWK 0.20 does not expose a proxy on ElectrumClientBuilder. Keep LWK's
+// scanner and inject the same authenticated client used for raw RPCs.
+struct TorElectrum(electrum_client::Client);
+impl BlockchainBackend for TorElectrum {
+    fn tip(&mut self) -> Result<BlockHeader, LwkError> {
+        Ok(encode::deserialize(
+            &self.0.block_headers_subscribe_raw()?.header,
+        )?)
+    }
+    fn broadcast(&self, tx: &Transaction) -> Result<Txid, LwkError> {
+        use lwk_wollet::elements::bitcoin::hashes::Hash;
+        let id = self.0.transaction_broadcast_raw(&encode::serialize(tx))?;
+        if id.to_byte_array() != tx.txid().to_byte_array() {
+            return Err(LwkError::TxidMismatch);
+        }
+        Ok(tx.txid())
+    }
+    fn get_transactions(&self, ids: &[Txid]) -> Result<Vec<Transaction>, LwkError> {
+        use lwk_wollet::elements::{bitcoin, bitcoin::hashes::Hash};
+        let keys: Vec<_> = ids
+            .iter()
+            .map(|id| bitcoin::Txid::from_byte_array(id.to_byte_array()))
+            .collect();
+        let data = self.0.batch_transaction_get_raw(&keys)?;
+        if data.len() != ids.len() {
+            return Err(LwkError::TxidMismatch);
+        }
+        data.into_iter()
+            .zip(ids)
+            .map(|(raw, id)| {
+                let tx: Transaction = encode::deserialize(&raw)?;
+                if tx.txid() != *id {
+                    return Err(LwkError::TxidMismatch);
+                }
+                Ok(tx)
+            })
+            .collect()
+    }
+    fn get_headers(
+        &self,
+        heights: &[u32],
+        _: &HashMap<u32, BlockHash>,
+    ) -> Result<Vec<BlockHeader>, LwkError> {
+        self.0
+            .batch_block_header_raw(heights)?
+            .into_iter()
+            .map(|bytes| Ok(encode::deserialize(&bytes)?))
+            .collect()
+    }
+    fn get_scripts_history(&self, scripts: &[&Script]) -> Result<Vec<Vec<History>>, LwkError> {
+        let keys: Vec<_> = scripts
+            .iter()
+            .map(|s| lwk_wollet::elements::bitcoin::Script::from_bytes(s.as_bytes()))
+            .collect();
+        Ok(self
+            .0
+            .batch_script_get_history(&keys)?
+            .into_iter()
+            .map(|rows| rows.into_iter().map(History::from).collect())
+            .collect())
+    }
 }
 
 impl LiquidChain {
@@ -675,11 +742,7 @@ impl LiquidChain {
         } else {
             format!("tcp://{url}")
         };
-        let config = electrum_client::ConfigBuilder::new()
-            .timeout(Some(ELECTRUM_TIMEOUT))
-            .validate_domain(*validate_domain)
-            .build();
-        electrum_client::Client::from_config(&url, config)
+        crate::route::electrum(&url, ELECTRUM_TIMEOUT, 1, *validate_domain)
             .map_err(|e| sync_err("Electrum connection failed", e))
     }
 
@@ -689,6 +752,9 @@ impl LiquidChain {
     ) -> Result<T, TemplarError> {
         match &self.rpc {
             Some(rpc) => f(Backend::Rpc(rpc.lock().unwrap_or_else(|e| e.into_inner()))),
+            None if crate::route::tor_enabled() => {
+                f(Backend::Tor(Box::new(TorElectrum(self.raw_electrum()?))))
+            }
             None => f(Backend::Electrum(Box::new(self.electrum()?))),
         }
     }
@@ -723,6 +789,7 @@ impl LiquidChain {
                 Backend::Rpc(rpc) => {
                     lwk_wollet::pegin::fetch_last_full_header(&*rpc, network, height)
                 }
+                Backend::Tor(c) => lwk_wollet::pegin::fetch_last_full_header(&*c, network, height),
                 Backend::Electrum(c) => {
                     lwk_wollet::pegin::fetch_last_full_header(&*c, network, height)
                 }
@@ -810,6 +877,7 @@ impl LiquidChain {
     pub fn tip_height(&self) -> Result<u32, TemplarError> {
         self.with_backend(|b| match b {
             Backend::Rpc(mut rpc) => Ok(rpc.tip().map_err(|e| sync_err("tip", e))?.height),
+            Backend::Tor(mut c) => Ok(c.tip().map_err(|e| sync_err("tip", e))?.height),
             Backend::Electrum(mut c) => Ok(c.tip().map_err(|e| sync_err("tip", e))?.height),
         })
     }
@@ -828,6 +896,9 @@ impl LiquidChain {
             Backend::Rpc(mut rpc) => rpc
                 .full_scan_to_index(wollet, index)
                 .map_err(|e| sync_err("scan", e)),
+            Backend::Tor(mut c) => c
+                .full_scan_to_index(wollet, index)
+                .map_err(|e| sync_err("Liquid scan", e)),
             Backend::Electrum(mut c) => c
                 .full_scan_to_index(wollet, index)
                 .map_err(|e| sync_err("scan", e)),
@@ -845,6 +916,7 @@ impl LiquidChain {
         self.with_backend(|b| {
             match b {
                 Backend::Rpc(rpc) => rpc.broadcast(tx),
+                Backend::Tor(c) => c.broadcast(tx),
                 Backend::Electrum(c) => c.broadcast(tx),
             }
             .map_err(|e| LiquidError::BroadcastFailed(format!("Broadcast: {e}")).into())

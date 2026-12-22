@@ -133,6 +133,21 @@ pub(crate) fn transport(_state: &AppState) -> Transport {
 /// round's timeout, a bounded answer, error texts without the URL. A GET
 /// with a proxy (a directory's keys) is tunnelled through that relay.
 fn http_transport(request: &pj::HttpRequest) -> Result<pj::HttpAnswer, String> {
+    #[cfg(feature = "block-filters")]
+    if let Some(relay) = &request.proxy {
+        if templar_core::route::tor_enabled() && request.method == "GET" {
+            let answer = templar_core::http::keys_via_tor(
+                relay,
+                &request.url,
+                request.content_type,
+                request.max_answer_bytes,
+            )?;
+            return Ok(pj::HttpAnswer {
+                status: answer.status.as_u16(),
+                body: answer.body,
+            });
+        }
+    }
     let client = match &request.proxy {
         Some(relay) => templar_core::http::client_through(request.timeout, relay)?,
         None => templar_core::http::client(request.timeout)?,

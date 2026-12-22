@@ -36,6 +36,7 @@ name = "embed"
 path = "../../examples/embed.rs"
 
 [features]
+block-filters = ["templar-core/block-filters"]
 default = ["hardware", "protocol", "payjoin"]
 # The Templar Protocol connector methods: `get_protocol_escrow_xpub`,
 # `protocol_check_pset`, `protocol_is_check_pset` (docs/CONNECTOR.md).

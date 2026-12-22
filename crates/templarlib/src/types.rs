@@ -185,7 +185,7 @@ pub struct WalletSummaryDto {
     pub name: String,
     /// "singlesig" | "multisig" | "watch_only" | "policy"
     pub wallet_type: String,
-    /// "testnet" | "mainnet"
+    /// "testnet4" | "regtest"
     pub network: String,
     pub balance_sats: i64,
     pub tx_count: usize,
@@ -320,7 +320,7 @@ pub struct DashboardDto {
     /// this wallet is open on.
     #[serde(default)]
     pub liquid_network: String,
-    /// `bitcoin-testnet` | `bitcoin-regtest` — the network the Bitcoin side
+    /// `bitcoin-testnet4` | `bitcoin-regtest` — the network the Bitcoin side
     /// of this wallet is open on (regtest beside a lab's Liquid regtest).
     #[serde(default)]
     pub bitcoin_network: String,
@@ -487,7 +487,7 @@ pub struct LiquidEndpointDto {
 
 #[derive(Serialize, Debug)]
 pub struct BitcoinEndpointDto {
-    /// `bitcoin-testnet` | `bitcoin-regtest`.
+    /// `bitcoin-testnet4` | `bitcoin-regtest`.
     pub network: String,
     pub electrum_url: String,
     pub source: String,

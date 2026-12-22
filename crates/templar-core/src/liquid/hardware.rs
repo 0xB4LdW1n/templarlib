@@ -129,6 +129,12 @@ impl JadeLiquidSigner {
     /// Connect to a specific serial port and unlock the device on it for
     /// `network`.
     pub fn connect_port_on(network: &LiquidNetwork, port: &str) -> Result<Self, TemplarError> {
+        if crate::route::tor_enabled() {
+            return Err(tagged(
+                ERR_DEVICE_NOT_READY,
+                "Jade PIN server unavailable over Tor",
+            ));
+        }
         let network = network.jade_network();
         let jade = Jade::from_serial(network, port, Some(IO_TIMEOUT))
             .map_err(|e| tagged(ERR_DEVICE_NOT_READY, format!("{port}: {e}")))?;

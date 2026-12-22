@@ -1,0 +1,41 @@
+[package]
+name = "templar-network-experiment"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+publish = false
+edition = "2021"
+
+# Keep unreleased transport dependencies out of the application lockfile.
+[workspace]
+
+[features]
+default = ["tor", "block-filters"]
+tor = ["dep:tokio", "dep:arti-client", "dep:tor-rtcompat"]
+block-filters = ["dep:tokio", "dep:bdk_kyoto"]
+
+[dependencies]
+futures = "0.3"
+async-trait = "0.1"
+base64 = "0.22"
+templar-core = { path = "../../crates/templar-core", features = ["experimental-transports"] }
+bdk_wallet = "3.2"
+serde = { version = "1.0", features = ["derive"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Optional transports. They share one network runtime and SQLite library.
+tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "sync", "io-util", "macros"], optional = true }
+arti-client = { version = "0.49", default-features = false, features = ["tokio", "rustls", "compression", "onion-service-client", "static-sqlite"], optional = true }
+tor-rtcompat = { version = "0.49", default-features = false, features = ["tokio", "rustls"], optional = true }
+bdk_kyoto = { version = "0.19", optional = true }
+
+[dev-dependencies]
+webpki-roots = "1"
+tempfile = "3"
+
+[[example]]
+name = "tor_preview"
+crate-type = ["cdylib"]
+required-features = ["tor"]
+
+[[example]]
+name = "tor_check"
+required-features = ["tor"]

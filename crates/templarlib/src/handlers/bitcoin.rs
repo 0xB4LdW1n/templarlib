@@ -896,7 +896,7 @@ pub fn get_wallet_info(state: &AppState, wallet_id: &str) -> Result<WalletInfoDt
         network: if state.bitcoin_backend().network == bdk_wallet::bitcoin::Network::Regtest {
             "Regtest"
         } else {
-            "Testnet"
+            "Testnet4"
         }
         .to_string(),
         master_fingerprint: fingerprint,

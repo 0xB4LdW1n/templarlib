@@ -18,7 +18,7 @@ unless you ask otherwise.
 Both crates in this repository, `templar-core` and `templarlib`, with
 default features and with `hardware`, `protocol` or `payjoin` turned off.
 
-The library runs on Bitcoin testnet and Liquid testnet, plus a local Liquid
+The library runs on Bitcoin Testnet4 and Liquid testnet, plus a local Liquid
 regtest for development, and refuses mainnet by design. No report can put
 real funds at risk today; the key handling, the vault and the signing checks
 are the ones mainnet will use, and that is what matters. Templar Protocol: Today the protocol runs on a test regtest; in beta it will run on a server of ours; then Liquid mainnet.
@@ -212,19 +212,6 @@ removed as soon as its crate leaves `Cargo.lock`. `cargo audit` also prints
 informational warnings about unmaintained or unsound crates deeper in the
 graph; those do not fail CI, and `cargo deny` fails on an unmaintained
 crate only when this workspace depends on it directly.
-
-**SQLite bundled by the wallet database.** `bdk_wallet` 3 keeps each
-Bitcoin wallet in a SQLite file through `bdk_chain` 0.23, which pins
-`rusqlite` 0.31 and so `libsqlite3-sys` 0.28, bundling SQLite 3.45. The fix
-(SQLite 3.54) is only in `rusqlite` 0.41 and later; no `bdk_chain` release
-uses it yet. The flaw needs a crafted write-ahead log (`-wal`) beside a
-database the process opens. The engine never puts a wallet database in WAL
-mode, and it removes any `-wal` or `-shm` file beside one before opening it
-(`bitcoin/store.rs`), so such a file never reaches SQLite.
-
-| Advisory | Crate | Issue | Removed by |
-|---|---|---|---|
-| RUSTSEC-2026-0459 | libsqlite3-sys 0.28 | SQLite before 3.54 can return uninitialized page-cache memory when a database is opened with a crafted `-wal` file | `bdk_chain` moving to `rusqlite` 0.41 or later |
 
 **Unmaintained crate.**
 
